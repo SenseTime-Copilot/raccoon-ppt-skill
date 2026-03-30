@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -17,8 +18,178 @@ class APIError(Exception):
 FINAL_STATUSES = {"succeeded", "failed", "canceled"}
 
 
+CATEGORY_OPTIONS = {
+    "role": [
+        "企业管理者（CEO/总监/经理）",
+        "学生",
+        "研究人员",
+        "销售",
+        "市场",
+        "营销",
+        "产品经理",
+        "项目经理",
+        "教师",
+        "培训师",
+        "财务",
+        "会计",
+        "行政",
+        "人力资源",
+    ],
+    "scene": [
+        "工作汇报",
+        "市场调研",
+        "培训教学",
+        "学术演讲",
+        "商业提案",
+        "活动策划",
+    ],
+    "audience": [
+        "公司内部（上级/同事/下属）",
+        "外部客户",
+        "投资人",
+        "学生",
+        "大众群体",
+        "专业人士",
+    ],
+}
+
+
+CATEGORY_ALIASES = {
+    "role": {
+        "老板": "企业管理者（CEO/总监/经理）",
+        "高管": "企业管理者（CEO/总监/经理）",
+        "总监": "企业管理者（CEO/总监/经理）",
+        "经理": "企业管理者（CEO/总监/经理）",
+        "主管": "企业管理者（CEO/总监/经理）",
+        "创业者": "企业管理者（CEO/总监/经理）",
+        "创始人": "企业管理者（CEO/总监/经理）",
+        "联合创始人": "企业管理者（CEO/总监/经理）",
+        "学生": "学生",
+        "博士": "研究人员",
+        "研究员": "研究人员",
+        "科研": "研究人员",
+        "学者": "研究人员",
+        "销售": "销售",
+        "商务": "销售",
+        "市场": "市场",
+        "市场运营": "市场",
+        "营销": "营销",
+        "运营": "营销",
+        "增长": "营销",
+        "产品": "产品经理",
+        "产品负责人": "产品经理",
+        "项目": "项目经理",
+        "项目负责人": "项目经理",
+        "老师": "教师",
+        "讲师": "教师",
+        "授课": "教师",
+        "培训": "培训师",
+        "教练": "培训师",
+        "财务": "财务",
+        "finance": "财务",
+        "会计": "会计",
+        "出纳": "会计",
+        "行政": "行政",
+        "助理": "行政",
+        "hr": "人力资源",
+        "hrbp": "人力资源",
+        "招聘": "人力资源",
+        "人力": "人力资源",
+    },
+    "scene": {
+        "汇报": "工作汇报",
+        "复盘": "工作汇报",
+        "总结": "工作汇报",
+        "周报": "工作汇报",
+        "月报": "工作汇报",
+        "季度": "工作汇报",
+        "年终": "工作汇报",
+        "调研": "市场调研",
+        "竞品": "市场调研",
+        "洞察": "市场调研",
+        "分析": "市场调研",
+        "培训": "培训教学",
+        "内训": "培训教学",
+        "课程": "培训教学",
+        "workshop": "培训教学",
+        "教学": "培训教学",
+        "学术": "学术演讲",
+        "答辩": "学术演讲",
+        "论文": "学术演讲",
+        "研究汇报": "学术演讲",
+        "路演": "商业提案",
+        "pitch": "商业提案",
+        "提案": "商业提案",
+        "融资": "商业提案",
+        "客户方案": "商业提案",
+        "活动": "活动策划",
+        "发布会": "活动策划",
+        "沙龙": "活动策划",
+        "峰会": "活动策划",
+        "策划": "活动策划",
+    },
+    "audience": {
+        "内部": "公司内部（上级/同事/下属）",
+        "上级": "公司内部（上级/同事/下属）",
+        "同事": "公司内部（上级/同事/下属）",
+        "团队": "公司内部（上级/同事/下属）",
+        "员工": "公司内部（上级/同事/下属）",
+        "客户": "外部客户",
+        "甲方": "外部客户",
+        "合作伙伴": "外部客户",
+        "渠道": "外部客户",
+        "投资人": "投资人",
+        "投资机构": "投资人",
+        "vc": "投资人",
+        "学生": "学生",
+        "学员": "学生",
+        "本科生": "学生",
+        "研究生": "学生",
+        "大众": "大众群体",
+        "公众": "大众群体",
+        "小白": "大众群体",
+        "新手": "大众群体",
+        "专家": "专业人士",
+        "同行": "专业人士",
+        "从业者": "专业人士",
+        "专业": "专业人士",
+    },
+}
+
+
 def stderr(msg: str) -> None:
     print(msg, file=sys.stderr)
+
+
+def generate_internal_label(value: str) -> str:
+    cleaned = re.sub(r"\s+", "", value.strip())
+    cleaned = re.sub(r"[，。、“”\"'：:；;,.!?！？（）()【】\\[\\]<>《》/]+", "", cleaned)
+    if not cleaned:
+        return "未分类"
+    return cleaned[:12]
+
+
+def normalize_category(kind: str, value: str) -> Dict[str, str]:
+    raw = (value or "").strip()
+    if not raw:
+        raise APIError(f"{kind} 不能为空")
+
+    options = CATEGORY_OPTIONS[kind]
+    aliases = CATEGORY_ALIASES[kind]
+    lowered = raw.lower()
+
+    if raw in options:
+        return {"value": raw, "source": "exact"}
+
+    for option in options:
+        if raw in option or option in raw:
+            return {"value": option, "source": "fuzzy"}
+
+    for alias, mapped in aliases.items():
+        if alias in lowered or alias in raw:
+            return {"value": mapped, "source": "alias"}
+
+    return {"value": generate_internal_label(raw), "source": "generated"}
 
 
 class PPTClient:
@@ -182,13 +353,21 @@ def build_client(args: argparse.Namespace) -> PPTClient:
 
 def cmd_create_job(args: argparse.Namespace) -> int:
     client = build_client(args)
-    data = client.create_job(args.prompt, args.role, args.scene, args.audience)
+    role_info = normalize_category("role", args.role)
+    scene_info = normalize_category("scene", args.scene)
+    audience_info = normalize_category("audience", args.audience)
+    data = client.create_job(
+        args.prompt,
+        role_info["value"],
+        scene_info["value"],
+        audience_info["value"],
+    )
     state = normalize_state(
         {
             "prompt": args.prompt,
-            "role": args.role,
-            "scene": args.scene,
-            "audience": args.audience,
+            "role": role_info["value"],
+            "scene": scene_info["value"],
+            "audience": audience_info["value"],
             **data,
         }
     )
@@ -229,13 +408,21 @@ def cmd_generate(args: argparse.Namespace) -> int:
         missing = [name for name in ["prompt", "role", "scene", "audience"] if not getattr(args, name)]
         if missing:
             raise APIError(f"缺少创建任务所需字段: {', '.join(missing)}")
-        data = client.create_job(args.prompt, args.role, args.scene, args.audience)
+        role_info = normalize_category("role", args.role)
+        scene_info = normalize_category("scene", args.scene)
+        audience_info = normalize_category("audience", args.audience)
+        data = client.create_job(
+            args.prompt,
+            role_info["value"],
+            scene_info["value"],
+            audience_info["value"],
+        )
         state = normalize_state(
             {
                 "prompt": args.prompt,
-                "role": args.role,
-                "scene": args.scene,
-                "audience": args.audience,
+                "role": role_info["value"],
+                "scene": scene_info["value"],
+                "audience": audience_info["value"],
                 **data,
             }
         )
@@ -288,6 +475,15 @@ def main() -> int:
     reply_job.add_argument("--job-id", required=True)
     reply_job.add_argument("--answer", required=True)
     reply_job.set_defaults(func=cmd_reply_job)
+
+    normalize = subparsers.add_parser("normalize-category", help="归一化分类值")
+    normalize.add_argument("kind", choices=["role", "scene", "audience"])
+    normalize.add_argument("value")
+    normalize.set_defaults(
+        func=lambda args: (
+            print(json.dumps(normalize_category(args.kind, args.value), ensure_ascii=False, indent=2)) or 0
+        )
+    )
 
     generate = subparsers.add_parser("generate", help="统一创建/继续/轮询入口")
     add_common_args(generate)

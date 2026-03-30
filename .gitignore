@@ -1,3 +1,41 @@
+# Project specific
+output/
+tmp/
+artifacts/
+downloads/
+*.state.json
+*state*.json
+*.trace.json
+*.debug.json
+*.response.json
+*.request.json
+*.local.json
+
+# AI dev tools / local agent configs
+.cursor/
+.windsurf/
+.cline/
+.roo/
+.aider*
+.llm/
+.openai/
+.claude/
+.gemini/
+.augment/
+.continue/
+.copilot/
+.kiro/
+.codeium/
+.tabnine/
+.sourcegraph/
+.zed/
+
+# Editor / IDE local configs
+.vscode/
+.idea/
+.fleet/
+.zed-state/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

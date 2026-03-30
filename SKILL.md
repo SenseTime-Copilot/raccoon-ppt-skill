@@ -92,6 +92,7 @@ export RACCOON_API_TOKEN="your-token"
 
 - [references/CHEATSHEET.md](references/CHEATSHEET.md)
 - [references/API_REFERENCE.md](references/API_REFERENCE.md)
+- [references/CATEGORY_MAPPING.md](references/CATEGORY_MAPPING.md)
 
 ## 标准工作流
 

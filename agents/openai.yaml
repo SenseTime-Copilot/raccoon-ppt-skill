@@ -5,3 +5,32 @@ interface:
 
 policy:
   allow_implicit_invocation: true
+
+instructions: |
+  When user wants to generate a PPT/slides/presentation:
+
+  1. Extract or ask for minimal required fields:
+     - prompt: what PPT to create
+     - role: speaker identity (e.g., "培训师", "企业管理者")
+     - scene: usage scenario (e.g., "培训教学", "商业提案")
+     - audience: target audience (e.g., "公司内部", "投资人")
+
+  2. Call `python3 scripts/main.py generate` with collected fields
+
+  3. Auto-poll task status, handle three outcomes:
+     - succeeded: return download_url
+     - waiting_user_input: ask user the question, then resume with --resume-state
+     - failed: show error_message
+
+  4. Never expose internal details like job_id, plan_id, outline to user
+
+  Examples:
+  - "帮我做一份 AI Agent 培训 PPT" → infer role/scene/audience, create task
+  - "继续刚才的 PPT，重点讲协作" → resume with --resume-state
+
+examples:
+  - user: "帮我生成一份面向投资人的 AI 创业项目路演 PPT"
+    assistant: "调用 generate --prompt '...' --role '企业管理者（CEO/总监/经理）' --scene '商业提案' --audience '投资人'"
+
+  - user: "继续，重点讲多 Agent 协作"
+    assistant: "调用 generate --prompt '重点讲多 Agent 协作' --resume-state ./output/ppt_job_state.json"

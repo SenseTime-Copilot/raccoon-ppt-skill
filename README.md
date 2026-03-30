@@ -152,11 +152,11 @@ Authorization: Bearer $RACCOON_API_TOKEN
 
 - 还没有做真实环境的端到端联调
 - 目前只实现最小闭环，不包含结构化 `*_other_detail`
-- 当前脚本已支持任务续跑，但“从自然语言自动推断 role/scene/audience”仍主要依赖宿主模型，不在脚本里做复杂规则解析
-- “无法匹配枚举时自动生成分类标签”目前还是 skill 设计约束，尚未在脚本里实现独立分类模块
+- 当前脚本已支持任务续跑，但”从自然语言自动推断 role/scene/audience”仍主要依赖宿主模型，不在脚本里做复杂规则解析
 
-## 参考资料
+## 参考文档
 
-- [SKILL.md](./SKILL.md)
-- [references/CHEATSHEET.md](./references/CHEATSHEET.md)
-- [references/API_REFERENCE.md](./references/API_REFERENCE.md)
+- [SKILL.md](./SKILL.md) - Skill 定义和使用规则
+- [references/API_REFERENCE.md](./references/API_REFERENCE.md) - 完整 API 文档
+- [references/CHEATSHEET.md](./references/CHEATSHEET.md) - API 快速参考
+- [references/CATEGORY_MAPPING.md](./references/CATEGORY_MAPPING.md) - 分类归并规则
