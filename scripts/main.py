@@ -230,6 +230,8 @@ class PPTClient:
         try:
             with request.urlopen(req, timeout=self.REQUEST_TIMEOUT) as resp:
                 raw = resp.read().decode("utf-8")
+        except TimeoutError as exc:
+            raise APIError(f"请求超时，请检查网络连接或稍后重试") from exc
         except error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             parsed_code = None
@@ -240,6 +242,9 @@ class PPTClient:
                 parsed_message = body.get("message") or detail
             except json.JSONDecodeError:
                 pass
+
+            if exc.code in (502, 503, 504):
+                raise APIError(f"服务暂时不可用 (HTTP {exc.code})，请稍后重试", code=parsed_code) from exc
             raise APIError(f"HTTP {exc.code}: {parsed_message}", code=parsed_code) from exc
         except error.URLError as exc:
             raise APIError(f"请求失败: {exc}") from exc
@@ -250,7 +255,15 @@ class PPTClient:
             raise APIError(f"响应不是合法 JSON: {raw}") from exc
 
         if data.get("code") != 0:
-            raise APIError(data.get("message") or "unknown error", code=data.get("code"))
+            code = data.get("code")
+            message = data.get("message") or "unknown error"
+
+            if code == 600020:
+                raise APIError("当前有多个 PPT 任务正在执行，请稍后再试", code=code)
+            elif code == 600021:
+                raise APIError("任务当前不可回复，请先查看最新状态", code=code)
+
+            raise APIError(message, code=code)
         return data.get("data", {})
 
     def create_job(self, prompt: str, role: str, scene: str, audience: str) -> Dict[str, Any]:
