@@ -203,7 +203,7 @@ def normalize_category(kind: str, value: str) -> Dict[str, str]:
 
 
 class PPTClient:
-    REQUEST_TIMEOUT = 30
+    REQUEST_TIMEOUT = 180
 
     def __init__(self, host: Optional[str] = None, token: Optional[str] = None):
         self.host = (host or os.environ.get("RACCOON_API_HOST", "https://xiaohuanxiong.com")).rstrip("/")
