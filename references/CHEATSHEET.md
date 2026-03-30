@@ -52,6 +52,21 @@ $RACCOON_API_HOST/api/open/office/v2
 | `failed` | 已失败 | 展示 `error_message` |
 | `canceled` | 已取消 | 通知用户重试 |
 
+## download_url 使用说明
+
+当任务状态为 `succeeded` 时，响应中的 `download_url` 是预签名的 S3 下载地址。
+
+**重要提示：**
+- `download_url` 是标准 JSON 字符串，可能包含 `\u0026` 等转义字符
+- Python 的 `json.loads()` 会自动将 `\u0026` 转换为 `&`
+- 解析后的 `download_url` 可直接用于下载，无需手动替换或编码
+- 直接使用：`requests.get(download_url)` 或在浏览器中打开
+
+**错误做法：**
+- ❌ 手动将 `\u0026` 替换为 `&`
+- ❌ 对整个 URL 再次进行 URL 编码
+- ❌ 修改 URL 中的任何参数
+
 ## 当前推荐枚举
 
 `role`：

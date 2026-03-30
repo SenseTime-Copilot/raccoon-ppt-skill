@@ -38,31 +38,45 @@ export RACCOON_API_TOKEN="your-token"
 python3 scripts/main.py auth-check
 ```
 
-## 快速开始
+## 快速开始（OpenClaw 使用）
 
 ### 1. 创建一个 PPT 任务
 
 ```bash
 python3 scripts/main.py generate \
-  --prompt "帮我生成一份 AI Agent 在企业落地实践的培训 PPT" \
-  --role "培训师" \
-  --scene "培训教学" \
-  --audience "公司内部（上级/同事/下属）"
+  --prompt “帮我生成一份 AI Agent 在企业落地实践的培训 PPT” \
+  --role “培训师” \
+  --scene “培训教学” \
+  --audience “公司内部（上级/同事/下属）”
 ```
 
-默认会先给前台约 2 分钟的观察窗口。如果任务仍在后台执行，脚本会提示“任务已受理，稍后可继续查看”，并把内部状态写到本地。
+默认使用 `--wait-mode short`，前台观察约 2 分钟后返回。任务状态保存到 `./output/jobs/{job_id}.json`。
 
 ### 2. 继续回答补充问题
 
-如果服务端返回 `waiting_user_input`，脚本会把任务状态保存到本地 state 文件。继续时：
-
+先查找最近的待回复任务：
 ```bash
-python3 scripts/main.py generate \
-  --prompt "重点展开多 Agent 协作、权限治理和评估体系" \
-  --resume-state ./output/ppt_job_state.json
+python3 scripts/main.py find-recent-job --statuses waiting_user_input
 ```
 
-### 3. 调试子命令
+然后继续：
+```bash
+python3 scripts/main.py generate \
+  --prompt “重点展开多 Agent 协作、权限治理和评估体系” \
+  --resume-state <返回的state_path>
+```
+
+### 3. 查看任务列表和进度
+
+```bash
+# 查看所有任务
+python3 scripts/main.py list-jobs
+
+# 查看单个任务状态
+python3 scripts/main.py check-job --state-path <state_path>
+```
+
+## 调试命令（可选）
 
 ```bash
 python3 scripts/main.py create-job \

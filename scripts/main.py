@@ -2,9 +2,11 @@
 
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -174,29 +176,72 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _match_alias(kind: str, raw: str, lowered: str) -> Optional[Dict[str, str]]:
+    aliases = CATEGORY_ALIASES[kind]
+    exact_matches = []
+    partial_matches = []
+
+    for alias, mapped in aliases.items():
+        alias_lower = alias.lower()
+        if lowered == alias_lower or raw == alias:
+            exact_matches.append((alias, mapped))
+        elif alias_lower in lowered or alias in raw:
+            partial_matches.append((alias, mapped))
+
+    if exact_matches:
+        exact_matches.sort(key=lambda item: len(item[0]), reverse=True)
+        best_length = len(exact_matches[0][0])
+        best = [item for item in exact_matches if len(item[0]) == best_length]
+        mapped_values = {mapped for _, mapped in best}
+        if len(mapped_values) == 1:
+            return {"value": best[0][1], "source": "alias"}
+        raise APIError(f"{kind} 存在歧义，请明确指定为以下之一：{' / '.join(sorted(mapped_values))}")
+
+    if partial_matches:
+        partial_matches.sort(key=lambda item: len(item[0]), reverse=True)
+        best_length = len(partial_matches[0][0])
+        best = [item for item in partial_matches if len(item[0]) == best_length]
+        mapped_values = {mapped for _, mapped in best}
+        if len(mapped_values) == 1:
+            return {"value": best[0][1], "source": "alias"}
+        raise APIError(f"{kind} 存在歧义，请明确指定为以下之一：{' / '.join(sorted(mapped_values))}")
+
+    return None
+
+
 def normalize_category(kind: str, value: str) -> Dict[str, str]:
     raw = (value or "").strip()
     if not raw:
         raise APIError(f"{kind} 不能为空")
 
     options = CATEGORY_OPTIONS[kind]
-    aliases = CATEGORY_ALIASES[kind]
     lowered = raw.lower()
 
     if raw in options:
         return {"value": raw, "source": "exact"}
 
-    for option in options:
-        if raw in option or option in raw:
-            return {"value": option, "source": "fuzzy"}
+    alias_match = _match_alias(kind, raw, lowered)
+    if alias_match:
+        return alias_match
 
-    for alias, mapped in aliases.items():
-        if alias in lowered or alias in raw:
-            return {"value": mapped, "source": "alias"}
+    fuzzy_candidates = []
+    for option in options:
+        if raw in option:
+            fuzzy_candidates.append(option)
+
+    if len(fuzzy_candidates) == 1:
+        return {"value": fuzzy_candidates[0], "source": "fuzzy"}
+    if len(fuzzy_candidates) > 1:
+        fuzzy_candidates.sort(key=lambda option: abs(len(option) - len(raw)))
+        best_gap = abs(len(fuzzy_candidates[0]) - len(raw))
+        best = [option for option in fuzzy_candidates if abs(len(option) - len(raw)) == best_gap]
+        if len(best) == 1:
+            return {"value": best[0], "source": "fuzzy"}
+        raise APIError(f"{kind} 存在歧义，请明确指定为以下之一：{' / '.join(sorted(mapped_values))}")
 
     options_text = " / ".join(options)
     raise APIError(
-        f"{kind} 未匹配到稳定枚举，请先在前置对话中归并后再创建任务。可用值：{options_text}"
+        f"{kind} 无法自动归类，请明确指定。可用值：{options_text}"
     )
 
 
@@ -330,41 +375,59 @@ def load_registry(registry_path: str) -> Dict[str, Any]:
 def save_registry(registry: Dict[str, Any], registry_path: str) -> None:
     path = Path(registry_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(registry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        tmp.write(json.dumps(registry, ensure_ascii=False, indent=2) + "\n")
+        tmp_path = Path(tmp.name)
+    os.replace(tmp_path, path)
+
+
+def with_registry_lock(registry_path: str):
+    path = Path(registry_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_file = lock_path.open("w", encoding="utf-8")
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    return lock_file
 
 
 def upsert_registry_entry(state: Dict[str, Any], state_path: str, registry_path: str) -> None:
-    registry = load_registry(registry_path)
-    jobs = registry.setdefault("jobs", [])
     job_id = state.get("job_id", "")
     if not job_id:
         return
 
-    entry = {
-        "job_id": job_id,
-        "status": state.get("status", ""),
-        "prompt": state.get("prompt", ""),
-        "role": state.get("role", ""),
-        "scene": state.get("scene", ""),
-        "audience": state.get("audience", ""),
-        "question": state.get("question", ""),
-        "download_url": state.get("download_url", ""),
-        "error_message": state.get("error_message", ""),
-        "state_path": state_path,
-        "updated_at": utc_now(),
-    }
+    lock_file = with_registry_lock(registry_path)
+    try:
+        registry = load_registry(registry_path)
+        jobs = registry.setdefault("jobs", [])
 
-    for idx, item in enumerate(jobs):
-        if item.get("job_id") == job_id:
-            created_at = item.get("created_at", utc_now())
-            entry["created_at"] = created_at
-            jobs[idx] = entry
-            save_registry(registry, registry_path)
-            return
+        entry = {
+            "job_id": job_id,
+            "status": state.get("status", ""),
+            "prompt": state.get("prompt", ""),
+            "role": state.get("role", ""),
+            "scene": state.get("scene", ""),
+            "audience": state.get("audience", ""),
+            "question": state.get("question", ""),
+            "download_url": state.get("download_url", ""),
+            "error_message": state.get("error_message", ""),
+            "state_path": state_path,
+            "updated_at": utc_now(),
+        }
 
-    entry["created_at"] = utc_now()
-    jobs.append(entry)
-    save_registry(registry, registry_path)
+        for idx, item in enumerate(jobs):
+            if item.get("job_id") == job_id:
+                created_at = item.get("created_at", utc_now())
+                entry["created_at"] = created_at
+                jobs[idx] = entry
+                save_registry(registry, registry_path)
+                return
+
+        entry["created_at"] = utc_now()
+        jobs.append(entry)
+        save_registry(registry, registry_path)
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
 
 
 def find_latest_job(
@@ -562,13 +625,16 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     status = state.get("status", "")
     if status not in FINAL_STATUSES and status != "waiting_user_input":
+        max_polls = args.max_polls
+        if args.wait_mode == "block" and max_polls == DEFAULT_SHORT_MAX_POLLS:
+            max_polls = DEFAULT_BLOCK_MAX_POLLS
         if args.wait_mode == "block":
             state = poll_until_terminal(
                 client,
                 state,
                 args.poll_interval,
                 args.initial_wait,
-                args.max_polls,
+                max_polls,
                 raise_on_timeout=True,
             )
         else:
@@ -577,7 +643,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 state,
                 args.poll_interval,
                 args.initial_wait,
-                args.max_polls,
+                max_polls,
                 raise_on_timeout=False,
             )
 
