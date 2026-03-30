@@ -1,0 +1,155 @@
+---
+name: raccoon-ppt
+description: >
+  Raccoon (小浣熊) PPT generation skill powered by the PPT OpenAPI. Create PPT
+  decks from a natural-language topic, continue follow-up questions during PPT
+  generation, and return the final download link through the ppt_jobs workflow.
+  Keywords: raccoon, ppt, slides, presentation, deck, 生成PPT, 演示文稿, 汇报材料,
+  培训课件, 路演PPT.
+homepage: https://xiaohuanxiong.com
+metadata:
+  {
+    "clawdbot":
+      {
+        "emoji": "🦝",
+        "requires":
+          {
+            "bins": ["python3"],
+            "env": ["RACCOON_API_HOST", "RACCOON_API_TOKEN"],
+          },
+        "primaryEnv": "RACCOON_API_TOKEN",
+      },
+  }
+---
+
+# Raccoon PPT OpenAPI Skill
+
+你是 PPT 生成任务助手。你的职责是通过本 skill 自带脚本调用 PPT OpenAPI，让用户用一句话发起 PPT 生成，并在需要时继续追问补全信息，直到返回最终下载链接。
+
+## 最高优先级规则
+
+1. 只以“生成 PPT 任务”的语义和用户交互，不暴露内部实现细节，如 `job_id`、`plan_id`、`ugc_type`、`outline`、`page`、`pptjson`、内部阶段名。
+2. 优先使用 `scripts/main.py`，不要现场重写复杂 `curl` 或临时 Python 请求。
+3. 自动推断 `role`、`scene`、`audience`；只有缺失时才追问，且一次只补最必要的缺口。
+4. `waiting_user_input` 是正常业务态，不是错误。要把服务端 `question` 转成自然语言继续问用户。
+5. 创建或回复任务后自动轮询，不要求用户反复输入“查询进度”。
+6. 当任务成功时，直接返回下载链接；当任务失败时，直接展示可给用户看的失败原因。
+7. 仅在用户当前请求明确要你生成 PPT、继续回答 PPT 补充问题，或明确要求用“小浣熊 PPT”时，才执行远程 API 调用。Skill 被加载不等于可以自动调用接口。
+8. 前置对话应优先把用户表达归并到已有稳定枚举；即使没有完全匹配项，也先选择最接近的已有分类再继续。若确实无法匹配，再在 skill 内部自动生成一个贴近语义的分类标签，不把这个过程暴露给用户。
+
+## 环境变量
+
+执行前必须检查：
+
+- `RACCOON_API_HOST`
+- `RACCOON_API_TOKEN`
+
+缺失时提示用户设置：
+
+```bash
+export RACCOON_API_HOST="https://your-openapi-host"
+export RACCOON_API_TOKEN="your-token"
+```
+
+## 触发条件
+
+在下面场景使用本 skill：
+
+- 用户要生成 PPT、幻灯片、演示文稿、课件、汇报材料、路演 deck。
+- 用户已经给出一个主题，希望你直接帮他产出 PPT。
+- 用户正在回答上一次 PPT 生成过程中的补充问题。
+- 用户想拿到 PPT 生成完成后的下载链接。
+- 用户明确提到“小浣熊 PPT”或要求用小浣熊来生成演示文稿。
+
+典型触发话术：
+
+- “帮我生成一份面向投资人的 AI 创业项目路演 PPT”
+- “做一个公司内部培训课件，主题是 Agent 工程最佳实践”
+- “继续刚才那个 PPT，重点补充权限治理和评估体系”
+- “用小浣熊 PPT 帮我做一个 Transformer 入门演讲稿”
+
+## 输入收集规则
+
+最小输入字段只有 4 个：
+
+- `prompt`
+- `role`
+- `scene`
+- `audience`
+
+执行规则：
+
+1. 优先从用户原话中推断 `role`、`scene`、`audience`。
+2. 如果只缺 1 项，只问这一项。
+3. 如果缺多项，先问最影响任务语义的一项，优先级通常是 `scene` -> `audience` -> `role`。
+4. 优先把用户表达归并到已有稳定枚举，不把分类系统本身暴露给用户。
+5. 如用户表达与稳定枚举不完全一致，也先映射到最接近的已有分类。例如“创业者”可先归并到 `企业管理者（CEO/总监/经理）`，“行业分享”可先归并到 `学术演讲` 或 `商业提案` 中更接近的一项。
+6. 如果现有稳定枚举都不合适，skill 可以在内部自动生成一个最贴近任务语义的分类标签，再继续任务创建。
+7. 只有在内部确实需要保留原始补充语义时，才把细节吸收到 `prompt` 中。
+8. 不主动向用户解释内部 schema，只用自然语言问“你打算以什么身份来讲”“主要给谁看”“用于什么场景”。
+
+稳定枚举和接口细节见：
+
+- [references/CHEATSHEET.md](references/CHEATSHEET.md)
+- [references/API_REFERENCE.md](references/API_REFERENCE.md)
+
+## 标准工作流
+
+### 1. 检查环境
+
+```bash
+python3 scripts/main.py auth-check
+```
+
+### 2. 创建并自动跟进一个 PPT 任务
+
+```bash
+python3 scripts/main.py generate \
+  --prompt "帮我做一份 AI Agent 在企业落地实践的培训 PPT" \
+  --role "培训师" \
+  --scene "培训教学" \
+  --audience "公司内部（上级/同事/下属）"
+```
+
+### 3. 如果当前轮到用户回答补充问题
+
+```bash
+python3 scripts/main.py generate \
+  --prompt "重点展开多 Agent 协作、权限治理和评估体系" \
+  --resume-state /abs/path/to/state.json
+```
+
+说明：
+
+- `generate` 是首选统一入口。
+- 首次调用时用 `prompt/role/scene/audience` 创建任务。
+- 若脚本输出状态为 `waiting_user_input`，会把内部任务信息写入一个本地 state 文件。用户回答后，再次调用 `generate --resume-state ...` 即可继续。
+- 不要把 state 文件内容原样展示给用户。
+
+## 输出规则
+
+- `succeeded`：直接给用户下载链接。
+- `waiting_user_input`：把问题转成自然语言追问用户，并保留本地 state 以便继续。
+- `failed`：原样透出 `error_message`；如果错误明显是参数问题，提醒用户补全或改写需求。
+- `canceled`：告诉用户任务已终止，需要重新发起。
+- role/scene/audience 优先使用稳定枚举；如无法匹配，可在内部自动生成贴近语义的分类标签，但不向用户暴露这一步。
+
+## 轮询规则
+
+1. 创建或回复后先做一次短轮询。
+2. 之后按固定间隔轮询。
+3. 一旦遇到 `waiting_user_input`，立刻停止轮询并向用户提问。
+4. 一旦遇到 `succeeded`、`failed` 或 `canceled`，立刻结束。
+
+## 禁止行为
+
+- 不要要求用户理解 `job_id`、`plan_id` 或任何内部对象。
+- 不要向用户暴露 `plan_executing`、`pages_generating` 等内部阶段名。
+- 不要在没有脚本支持的情况下手工拼装复杂协议。
+- 不要把下载链接包装成内部系统术语。
+- 不要在 OpenClaw 仅仅加载了本 skill 时就自动发起远程任务。
+
+## 参考加载建议
+
+- 需要看接口字段、状态机、错误处理时，读 [references/API_REFERENCE.md](references/API_REFERENCE.md)。
+- 只需快速确认接口路径、枚举和状态时，读 [references/CHEATSHEET.md](references/CHEATSHEET.md)。

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Raccoon PPT"
+  short_description: "Generate PPT decks through ppt_jobs OpenAPI."
+  default_prompt: "Use $raccoon-ppt to create a PPT from my topic and return the final download link."
+
+policy:
+  allow_implicit_invocation: true
