@@ -164,16 +164,24 @@ collect_inputs
 
 建议脚本采用以下策略：
 
-1. 创建或回复后，先短轮询一次。
-2. 后续固定间隔轮询。
-3. 遇到 `waiting_user_input` 立即停止轮询。
-4. 遇到 `succeeded`、`failed`、`canceled` 结束。
+1. 创建或回复后，先进入约 2 分钟的前台观察窗口。
+2. 若任务仍在 `queued/running`，优先结束当前阻塞并保留本地状态。
+3. 只有明确需要阻塞等待时，再进入长轮询。
+4. 遇到 `waiting_user_input` 立即停止轮询。
+5. 遇到 `succeeded`、`failed`、`canceled` 结束。
 
 默认实现可以采用：
 
-- 首次短轮询等待：2 秒
+- 首次短轮询等待：3 秒
 - 常规轮询间隔：5 秒
-- 默认最大轮询次数：120
+- 默认最大轮询次数：24
+
+面向 OpenClaw 的建议：
+
+- 默认不要在一次对话里阻塞 30 分钟到 2 小时。
+- 创建或回复任务后，先给前台约 2 分钟观察窗口，以便捕获快速返回的 `waiting_user_input` 或早期失败。
+- 在本地留存 `job_id -> state_path` 映射，后续通过内部状态文件继续查询。
+- 若用户明确要求一直等结果，再切换到长轮询模式。
 
 ## 7. 对用户的话术约束
 
@@ -192,6 +200,8 @@ python3 scripts/main.py auth-check
 python3 scripts/main.py create-job --prompt ... --role ... --scene ... --audience ...
 python3 scripts/main.py poll-job --job-id ...
 python3 scripts/main.py reply-job --job-id ... --answer ...
+python3 scripts/main.py list-jobs
+python3 scripts/main.py check-job --state-path /abs/path/to/state.json
 python3 scripts/main.py generate --prompt ... --role ... --scene ... --audience ...
 python3 scripts/main.py generate --prompt ... --resume-state /abs/path/to/state.json
 ```
@@ -199,4 +209,6 @@ python3 scripts/main.py generate --prompt ... --resume-state /abs/path/to/state.
 其中：
 
 - `generate` 作为统一高层入口，负责创建、回复、轮询和本地 state 持久化。
+- `generate` 默认采用短轮询模式，更适合长耗时任务。
 - `create-job`、`poll-job`、`reply-job` 作为调试和细粒度操作入口。
+- `list-jobs`、`check-job` 用于查看已留存任务。

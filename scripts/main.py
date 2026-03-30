@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -12,10 +13,19 @@ from urllib import error, request
 
 
 class APIError(Exception):
-    pass
+    def __init__(self, message: str, code: Optional[int] = None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
 
 
 FINAL_STATUSES = {"succeeded", "failed", "canceled"}
+PENDING_STATUSES = {"queued", "running", "waiting_user_input"}
+DEFAULT_REGISTRY_PATH = "./output/job_registry.json"
+DEFAULT_INITIAL_WAIT = 3
+DEFAULT_POLL_INTERVAL = 5
+DEFAULT_SHORT_MAX_POLLS = 24
+DEFAULT_BLOCK_MAX_POLLS = 120
 
 
 CATEGORY_OPTIONS = {
@@ -161,6 +171,10 @@ def stderr(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def generate_internal_label(value: str) -> str:
     cleaned = re.sub(r"\s+", "", value.strip())
     cleaned = re.sub(r"[，。、“”\"'：:；;,.!?！？（）()【】\\[\\]<>《》/]+", "", cleaned)
@@ -224,7 +238,15 @@ class PPTClient:
                 raw = resp.read().decode("utf-8")
         except error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            raise APIError(f"HTTP {exc.code}: {detail}") from exc
+            parsed_code = None
+            parsed_message = detail
+            try:
+                body = json.loads(detail)
+                parsed_code = body.get("code")
+                parsed_message = body.get("message") or detail
+            except json.JSONDecodeError:
+                pass
+            raise APIError(f"HTTP {exc.code}: {parsed_message}", code=parsed_code) from exc
         except error.URLError as exc:
             raise APIError(f"请求失败: {exc}") from exc
 
@@ -234,7 +256,7 @@ class PPTClient:
             raise APIError(f"响应不是合法 JSON: {raw}") from exc
 
         if data.get("code") != 0:
-            raise APIError(data.get("message") or "unknown error")
+            raise APIError(data.get("message") or "unknown error", code=data.get("code"))
         return data.get("data", {})
 
     def create_job(self, prompt: str, role: str, scene: str, audience: str) -> Dict[str, Any]:
@@ -287,6 +309,64 @@ def load_state(state_path: str) -> Dict[str, Any]:
     return json.loads(Path(state_path).read_text(encoding="utf-8"))
 
 
+def default_state_path(job_id: str) -> str:
+    return f"./output/jobs/{job_id}.json"
+
+
+def load_registry(registry_path: str) -> Dict[str, Any]:
+    path = Path(registry_path)
+    if not path.exists():
+        return {"jobs": []}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_registry(registry: Dict[str, Any], registry_path: str) -> None:
+    path = Path(registry_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(registry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def upsert_registry_entry(state: Dict[str, Any], state_path: str, registry_path: str) -> None:
+    registry = load_registry(registry_path)
+    jobs = registry.setdefault("jobs", [])
+    job_id = state.get("job_id", "")
+    if not job_id:
+        return
+
+    entry = {
+        "job_id": job_id,
+        "status": state.get("status", ""),
+        "prompt": state.get("prompt", ""),
+        "role": state.get("role", ""),
+        "scene": state.get("scene", ""),
+        "audience": state.get("audience", ""),
+        "question": state.get("question", ""),
+        "download_url": state.get("download_url", ""),
+        "error_message": state.get("error_message", ""),
+        "state_path": state_path,
+        "updated_at": utc_now(),
+    }
+
+    for idx, item in enumerate(jobs):
+        if item.get("job_id") == job_id:
+            created_at = item.get("created_at", utc_now())
+            entry["created_at"] = created_at
+            jobs[idx] = entry
+            save_registry(registry, registry_path)
+            return
+
+    entry["created_at"] = utc_now()
+    jobs.append(entry)
+    save_registry(registry, registry_path)
+
+
+def format_limit_error(message: str) -> str:
+    text = message or "当前有多个任务执行中，请稍后再试。"
+    if "未完成任务" in text or "任务数" in text or "上限" in text or "多个任务执行中" in text:
+        return "当前有多个 PPT 任务仍在执行中，请稍后再试或稍后回来查看之前的任务结果。"
+    return text
+
+
 def pretty_output(state: Dict[str, Any], state_path: Optional[str] = None) -> None:
     status = state.get("status", "")
     if status == "succeeded":
@@ -307,12 +387,19 @@ def pretty_output(state: Dict[str, Any], state_path: Optional[str] = None) -> No
     print(json.dumps(state, ensure_ascii=False, indent=2))
 
 
+def pretty_pending_output(state: Dict[str, Any], state_path: str) -> None:
+    print("PPT 任务已受理。创建或回复后的前置处理通常会在 2 分钟内完成，但最终生成通常仍需要 30 分钟到 2 小时。")
+    print("当前先不阻塞等待结果。后续你可以让我继续查看这个任务的进度或结果。")
+    print(f"本地状态文件：{state_path}")
+
+
 def poll_until_terminal(
     client: PPTClient,
     state: Dict[str, Any],
     poll_interval: int,
     initial_wait: int,
     max_polls: int,
+    raise_on_timeout: bool = True,
 ) -> Dict[str, Any]:
     job_id = state.get("job_id", "")
     if not job_id:
@@ -330,7 +417,9 @@ def poll_until_terminal(
         if idx < max_polls - 1:
             time.sleep(poll_interval)
 
-    raise APIError("轮询超时，任务仍未结束")
+    if raise_on_timeout:
+        raise APIError("轮询超时，任务仍未结束")
+    return state
 
 
 def cmd_auth_check(_args: argparse.Namespace) -> int:
@@ -394,6 +483,7 @@ def cmd_reply_job(args: argparse.Namespace) -> int:
 def cmd_generate(args: argparse.Namespace) -> int:
     client = build_client(args)
     state_path = args.state_path
+    registry_path = args.registry_path
     if args.resume_state:
         state = load_state(args.resume_state)
         state_path = args.resume_state
@@ -426,18 +516,62 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 **data,
             }
         )
+        if state.get("job_id") and args.state_path == "./output/ppt_job_state.json":
+            state_path = default_state_path(state["job_id"])
 
     status = state.get("status", "")
     if status not in FINAL_STATUSES and status != "waiting_user_input":
-        state = poll_until_terminal(
-            client,
-            state,
-            args.poll_interval,
-            args.initial_wait,
-            args.max_polls,
-        )
+        if args.wait_mode == "block":
+            state = poll_until_terminal(
+                client,
+                state,
+                args.poll_interval,
+                args.initial_wait,
+                args.max_polls,
+                raise_on_timeout=True,
+            )
+        else:
+            state = poll_until_terminal(
+                client,
+                state,
+                args.poll_interval,
+                args.initial_wait,
+                args.max_polls,
+                raise_on_timeout=False,
+            )
 
     save_state(state, state_path)
+    upsert_registry_entry(state, state_path, registry_path)
+    if state.get("status") in {"queued", "running"} and args.wait_mode == "short":
+        pretty_pending_output(state, state_path)
+    else:
+        pretty_output(state, state_path)
+    return 0
+
+
+def cmd_list_jobs(args: argparse.Namespace) -> int:
+    registry = load_registry(args.registry_path)
+    jobs = registry.get("jobs", [])
+    if args.status:
+        jobs = [job for job in jobs if job.get("status") == args.status]
+    print(json.dumps({"jobs": jobs}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_check_job(args: argparse.Namespace) -> int:
+    client = build_client(args)
+    if args.state_path:
+        state = load_state(args.state_path)
+    elif args.job_id:
+        state = {"job_id": args.job_id}
+    else:
+        raise APIError("需要提供 --state-path 或 --job-id")
+
+    latest = client.get_job(state["job_id"])
+    state = normalize_state(latest, state)
+    state_path = args.state_path or default_state_path(state["job_id"])
+    save_state(state, state_path)
+    upsert_registry_entry(state, state_path, args.registry_path)
     pretty_output(state, state_path)
     return 0
 
@@ -465,9 +599,9 @@ def main() -> int:
     poll_job = subparsers.add_parser("poll-job", help="轮询任务直到结束")
     add_common_args(poll_job)
     poll_job.add_argument("--job-id", required=True)
-    poll_job.add_argument("--initial-wait", type=int, default=2)
-    poll_job.add_argument("--poll-interval", type=int, default=5)
-    poll_job.add_argument("--max-polls", type=int, default=120)
+    poll_job.add_argument("--initial-wait", type=int, default=DEFAULT_INITIAL_WAIT)
+    poll_job.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL)
+    poll_job.add_argument("--max-polls", type=int, default=DEFAULT_BLOCK_MAX_POLLS)
     poll_job.set_defaults(func=cmd_poll_job)
 
     reply_job = subparsers.add_parser("reply-job", help="回复补充问题")
@@ -475,6 +609,18 @@ def main() -> int:
     reply_job.add_argument("--job-id", required=True)
     reply_job.add_argument("--answer", required=True)
     reply_job.set_defaults(func=cmd_reply_job)
+
+    list_jobs = subparsers.add_parser("list-jobs", help="查看本地已记录的任务")
+    list_jobs.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
+    list_jobs.add_argument("--status", choices=["queued", "running", "waiting_user_input", "succeeded", "failed", "canceled"])
+    list_jobs.set_defaults(func=cmd_list_jobs)
+
+    check_job = subparsers.add_parser("check-job", help="查看一个已记录任务的最新状态")
+    add_common_args(check_job)
+    check_job.add_argument("--job-id")
+    check_job.add_argument("--state-path")
+    check_job.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
+    check_job.set_defaults(func=cmd_check_job)
 
     normalize = subparsers.add_parser("normalize-category", help="归一化分类值")
     normalize.add_argument("kind", choices=["role", "scene", "audience"])
@@ -493,16 +639,18 @@ def main() -> int:
     generate.add_argument("--audience")
     generate.add_argument("--resume-state", help="继续已有 waiting_user_input 任务")
     generate.add_argument("--state-path", default="./output/ppt_job_state.json")
-    generate.add_argument("--initial-wait", type=int, default=2)
-    generate.add_argument("--poll-interval", type=int, default=5)
-    generate.add_argument("--max-polls", type=int, default=120)
+    generate.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
+    generate.add_argument("--wait-mode", choices=["short", "block"], default="short")
+    generate.add_argument("--initial-wait", type=int, default=DEFAULT_INITIAL_WAIT)
+    generate.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL)
+    generate.add_argument("--max-polls", type=int, default=DEFAULT_SHORT_MAX_POLLS)
     generate.set_defaults(func=cmd_generate)
 
     args = parser.parse_args()
     try:
         return args.func(args)
     except APIError as exc:
-        stderr(f"错误: {exc}")
+        stderr(f"错误: {format_limit_error(exc.message)}")
         return 1
     except FileNotFoundError as exc:
         stderr(f"错误: 找不到文件: {exc}")
