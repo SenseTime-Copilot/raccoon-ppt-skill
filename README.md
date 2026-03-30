@@ -1,10 +1,10 @@
 # 小浣熊 PPT 技能 (Raccoon PPT Skill)
 
-> 为 OpenClaw 设计的远程 PPT 生成技能，通过 PPT OpenAPI 提供“用户一句话发起 PPT 生成”的能力。
+> 为 OpenClaw 设计的远程 PPT 生成技能，主要用于“用户一句话新建一整份 PPT”，并支持继续已有任务或查询结果。
 
 ## 核心特性
 
-- 一句话发起 PPT 生成任务
+- 一句话新建一整份 PPT
 - 自动收集最小必要字段：`prompt`、`role`、`scene`、`audience`
 - 自动轮询任务状态，无需用户反复追问进度
 - 支持服务端补充提问并继续任务
@@ -13,7 +13,7 @@
 
 ## 面向 OpenClaw 的设计目标
 
-这个 skill 的目标不是让用户理解底层 PPT 编排流程，而是让 OpenClaw 在识别到“用户要生成 PPT”时，自动进入一个稳定的任务工作流：
+这个 skill 的目标不是让用户理解底层 PPT 编排流程，而是让 OpenClaw 在识别到“用户要新建一整份 PPT”时，自动进入一个稳定的任务工作流：
 
 1. 从用户自然语言中提取或追问最小输入
 2. 调用 PPT OpenAPI 创建任务
@@ -21,26 +21,7 @@
 4. 如遇补充问题，继续向用户追问
 5. 返回最终下载链接或失败原因
 
-OpenClaw 侧的关键触发依赖是：
-
-- `SKILL.md` 中的 `name`
-- `SKILL.md` 中的 `description`
-- `metadata.clawdbot`
-
-## 项目结构
-
-```text
-raccoon-ppt-skill/
-├── agents/
-│   └── openai.yaml
-├── references/
-│   ├── API_REFERENCE.md
-│   └── CHEATSHEET.md
-├── scripts/
-│   └── main.py
-├── SKILL.md
-└── README.md
-```
+OpenClaw 侧的关键触发依赖主要来自 `SKILL.md` 中的 `name`、`description` 和 `metadata.clawdbot`。
 
 ## 环境变量
 
@@ -106,10 +87,19 @@ python3 scripts/main.py find-recent-job --statuses queued,running,waiting_user_i
 下面这些请求应该能稳定触发本 skill：
 
 - “帮我生成一份给投资人的 AI 创业项目路演 PPT”
-- “做一个公司内部培训课件，主题是 Agent 工程最佳实践”
+- “直接做一个公司内部培训课件，主题是 Agent 工程最佳实践”
+- “帮我新建一份工作汇报 PPT，汇报过去一季度的模型平台建设进展”
 - “我想做一份工作汇报 PPT，汇报过去一季度的模型平台建设进展”
 - “继续刚才那个 PPT，我的补充是重点讲多 Agent 协作”
 - “用小浣熊 PPT 帮我生成一个面向学生的 Transformer 入门演讲稿 PPT”
+
+下面这些请求不应该直接触发本 skill：
+
+- “帮我润色这一页 PPT 的标题和 bullet”
+- “我已经有 PPT 了，帮我把第 3 页改得更像老板汇报”
+- “给我几个年终汇报的目录思路”
+- “把这段项目介绍改成更适合汇报的口语稿”
+- “我想先讨论一下这份汇报该怎么讲”
 
 ## 输入模型
 
@@ -171,13 +161,6 @@ Authorization: Bearer $RACCOON_API_TOKEN
 - 当前脚本会保留本地任务索引，方便后续继续查看，不需要把内部 `job_id` 直接暴露给终端用户。
 - 如果服务端返回“当前有多个任务执行中”的业务错误，应直接提示用户稍后再试，不要继续重复建单。
 - 当用户回来问“我的 PPT 好了吗”时，优先从本地任务索引里找最近未完成任务，再继续查询。
-
-## OpenClaw 接入建议
-
-- 用户首次发起生成时，调用 `generate`。
-- 如果 2 分钟内没有终态结果，就返回“任务已受理，稍后可继续查看”。
-- 用户后续回来询问进度时，优先调用 `find-recent-job --statuses queued,running,waiting_user_input` 找最近任务，再调用 `check-job`。
-- 如果命中任务上限类业务错误，直接提示用户已有多个任务执行中，不要重复重试建单。
 
 ## 参考文档
 

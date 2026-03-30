@@ -54,8 +54,6 @@ $RACCOON_API_HOST/api/open/office/v2
 
 ## 当前推荐枚举
 
-来源：`2c-backend/configs/config.yml` 中 `aipptx.*Options`。
-
 `role`：
 
 - `企业管理者（CEO/总监/经理）`
