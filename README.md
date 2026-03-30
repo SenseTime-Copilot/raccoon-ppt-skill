@@ -28,8 +28,13 @@ OpenClaw 侧的关键触发依赖主要来自 `SKILL.md` 中的 `name`、`descri
 执行前需要设置：
 
 ```bash
-export RACCOON_API_HOST="https://your-openapi-host"
 export RACCOON_API_TOKEN="your-token"
+```
+
+可选设置（默认为 https://xiaohuanxiong.com）：
+
+```bash
+export RACCOON_API_HOST="https://your-custom-host"
 ```
 
 校验方式：

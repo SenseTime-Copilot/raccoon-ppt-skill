@@ -23,9 +23,9 @@ class APIError(Exception):
 FINAL_STATUSES = {"succeeded", "failed", "canceled"}
 PENDING_STATUSES = {"queued", "running", "waiting_user_input"}
 DEFAULT_REGISTRY_PATH = "./output/job_registry.json"
-DEFAULT_INITIAL_WAIT = 3
+DEFAULT_INITIAL_WAIT = 0
 DEFAULT_POLL_INTERVAL = 10
-DEFAULT_SHORT_MAX_POLLS = 36
+DEFAULT_SHORT_MAX_POLLS = 1
 DEFAULT_BLOCK_MAX_POLLS = 180
 
 
@@ -182,8 +182,9 @@ def normalize_category(kind: str, value: str) -> Dict[str, str]:
     if not raw:
         raise APIError(f"{kind} 不能为空")
 
-    if len(raw) > 10:
-        raise APIError(f"{kind} 不能超过 10 个字符，当前为 {len(raw)} 个字符")
+    # 服务端不做强校验，但建议保持简短
+    if len(raw) > 20:
+        raise APIError(f"{kind} 建议不超过 20 个字符，当前为 {len(raw)} 个字符")
 
     options = CATEGORY_OPTIONS[kind]
 
@@ -205,7 +206,7 @@ class PPTClient:
     REQUEST_TIMEOUT = 30
 
     def __init__(self, host: Optional[str] = None, token: Optional[str] = None):
-        self.host = (host or os.environ.get("RACCOON_API_HOST", "")).rstrip("/")
+        self.host = (host or os.environ.get("RACCOON_API_HOST", "https://xiaohuanxiong.com")).rstrip("/")
         self.token = token or os.environ.get("RACCOON_API_TOKEN", "")
         if not self.host:
             raise APIError("未设置 RACCOON_API_HOST")
@@ -268,6 +269,13 @@ class PPTClient:
         return data.get("data", {})
 
     def create_job(self, prompt: str, role: str, scene: str, audience: str) -> Dict[str, Any]:
+        # 校验 prompt 长度（官方建议 1-2000 字）
+        prompt = prompt.strip()
+        if not prompt:
+            raise APIError("prompt 不能为空")
+        if len(prompt) > 2000:
+            raise APIError(f"prompt 不能超过 2000 个字符，当前为 {len(prompt)} 个字符")
+
         return self._request(
             "POST",
             "/ppt_jobs",
