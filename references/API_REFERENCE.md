@@ -35,8 +35,8 @@
 1. 从用户原话直接推断能确定的字段。
 2. 对缺失项逐个追问，不一次性问太多。
 3. 若用户回答不在推荐枚举内，优先归并到最接近的稳定枚举。
-4. 若仍无法匹配，skill 可在内部自动生成一个贴近语义的分类标签，不把这个过程暴露给用户。
-5. 若确有额外语义需要保留，可把补充说明吸收到 `prompt`。
+4. 若仍无法匹配，先继续通过自然语言追问，把输入收敛到最接近的稳定枚举。
+5. 若确有额外语义需要保留，可把补充说明吸收到 `prompt`，但当前版本不默认生成新的分类值。
 
 ## 3. 内部运行时状态
 
@@ -60,7 +60,7 @@
 
 - `job_id` 仅供脚本内部续跑，不直接给最终用户。
 - 如果未来服务端补齐结构化 `*_other_detail`，再扩展 state 结构。
-- 前置交互应尽量把用户语义收敛到稳定枚举；无法收敛时，由 skill 内部自动生成分类标签。
+- 前置交互应尽量把用户语义收敛到稳定枚举；当前版本未匹配时应继续前置收集，而不是自动生成新分类。
 
 ## 4. 接口定义
 
@@ -189,7 +189,7 @@ collect_inputs
 - 把服务端 `question` 改写成自然追问，不直接甩原始协议字段。
 - 返回成功结果时，直接说“PPT 已生成完成，可下载：...”
 - 失败时，不要输出堆栈，只给用户可理解的原因。
-- 做分类收集时，优先给出贴近稳定枚举的自然语言引导；若没有合适项，由 skill 在内部完成分类兜底。
+- 做分类收集时，优先给出贴近稳定枚举的自然语言引导；若没有合适项，继续前置追问并收敛到最接近的稳定枚举。
 
 ## 8. 命令行入口约定
 
@@ -202,6 +202,7 @@ python3 scripts/main.py poll-job --job-id ...
 python3 scripts/main.py reply-job --job-id ... --answer ...
 python3 scripts/main.py list-jobs
 python3 scripts/main.py check-job --state-path /abs/path/to/state.json
+python3 scripts/main.py find-recent-job --statuses queued,running,waiting_user_input
 python3 scripts/main.py generate --prompt ... --role ... --scene ... --audience ...
 python3 scripts/main.py generate --prompt ... --resume-state /abs/path/to/state.json
 ```
@@ -212,3 +213,75 @@ python3 scripts/main.py generate --prompt ... --resume-state /abs/path/to/state.
 - `generate` 默认采用短轮询模式，更适合长耗时任务。
 - `create-job`、`poll-job`、`reply-job` 作为调试和细粒度操作入口。
 - `list-jobs`、`check-job` 用于查看已留存任务。
+- `find-recent-job` 用于优先找回最近未完成或最近相关的任务。
+
+## 9. OpenClaw 响应模板
+
+建议按下面几类固定话术响应用户：
+
+### 9.1 已受理，稍后查看
+
+适用状态：
+
+- `queued`
+- `running`
+
+推荐话术：
+
+```text
+PPT 任务已经受理。前置处理通常会在 2 分钟内完成，但完整生成通常需要 30 分钟到 2 小时。你可以稍后回来，我可以继续帮你查看进度和结果。
+```
+
+### 9.2 需要补充信息
+
+适用状态：
+
+- `waiting_user_input`
+
+推荐话术：
+
+```text
+继续生成这份 PPT 还需要你补充一点信息：{question}
+```
+
+### 9.3 已完成
+
+适用状态：
+
+- `succeeded`
+
+推荐话术：
+
+```text
+PPT 已生成完成，可直接下载：{download_url}
+```
+
+### 9.4 任务过多
+
+适用场景：
+
+- 创建任务时命中“未完成任务数达到上限”
+
+推荐话术：
+
+```text
+你当前已有多个 PPT 任务正在执行，请稍后再试，或先等已有任务完成后再创建新的任务。
+```
+
+补充约定：
+
+- 若命中业务错误码 `600020`，应按“当前已有多个任务执行中”处理，不要继续重试建单。
+- 若命中业务错误码 `600021`，表示当前状态不允许 `reply`，应提示用户先查看最新状态，不要把它误判成补充问题本身。
+
+### 9.5 失败
+
+适用状态：
+
+- `failed`
+- `canceled`
+
+推荐话术：
+
+```text
+这次 PPT 任务未能完成：{error_message}
+```

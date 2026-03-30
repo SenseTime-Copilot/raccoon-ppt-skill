@@ -4,7 +4,6 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -175,14 +174,6 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def generate_internal_label(value: str) -> str:
-    cleaned = re.sub(r"\s+", "", value.strip())
-    cleaned = re.sub(r"[，。、“”\"'：:；;,.!?！？（）()【】\\[\\]<>《》/]+", "", cleaned)
-    if not cleaned:
-        return "未分类"
-    return cleaned[:12]
-
-
 def normalize_category(kind: str, value: str) -> Dict[str, str]:
     raw = (value or "").strip()
     if not raw:
@@ -203,7 +194,10 @@ def normalize_category(kind: str, value: str) -> Dict[str, str]:
         if alias in lowered or alias in raw:
             return {"value": mapped, "source": "alias"}
 
-    return {"value": generate_internal_label(raw), "source": "generated"}
+    options_text = " / ".join(options)
+    raise APIError(
+        f"{kind} 未匹配到稳定枚举，请先在前置对话中归并后再创建任务。可用值：{options_text}"
+    )
 
 
 class PPTClient:
@@ -360,8 +354,35 @@ def upsert_registry_entry(state: Dict[str, Any], state_path: str, registry_path:
     save_registry(registry, registry_path)
 
 
-def format_limit_error(message: str) -> str:
-    text = message or "当前有多个任务执行中，请稍后再试。"
+def find_latest_job(
+    registry_path: str,
+    statuses: Optional[set[str]] = None,
+    prompt_keyword: str = "",
+) -> Optional[Dict[str, Any]]:
+    registry = load_registry(registry_path)
+    jobs = registry.get("jobs", [])
+    prompt_keyword = (prompt_keyword or "").strip()
+
+    def matched(job: Dict[str, Any]) -> bool:
+        if statuses and job.get("status") not in statuses:
+            return False
+        if prompt_keyword and prompt_keyword not in job.get("prompt", ""):
+            return False
+        return True
+
+    filtered = [job for job in jobs if matched(job)]
+    if not filtered:
+        return None
+    filtered.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
+    return filtered[0]
+
+
+def format_api_error(exc: APIError) -> str:
+    text = exc.message or "请求失败，请稍后再试。"
+    if exc.code == 600020:
+        return "当前有多个 PPT 任务仍在执行中，请稍后再试或稍后回来查看之前的任务结果。"
+    if exc.code == 600021:
+        return "当前这份 PPT 任务暂时不处于可补充信息状态，请先查看最新进度，再决定是否继续补充。"
     if "未完成任务" in text or "任务数" in text or "上限" in text or "多个任务执行中" in text:
         return "当前有多个 PPT 任务仍在执行中，请稍后再试或稍后回来查看之前的任务结果。"
     return text
@@ -391,6 +412,13 @@ def pretty_pending_output(state: Dict[str, Any], state_path: str) -> None:
     print("PPT 任务已受理。创建或回复后的前置处理通常会在 2 分钟内完成，但最终生成通常仍需要 30 分钟到 2 小时。")
     print("当前先不阻塞等待结果。后续你可以让我继续查看这个任务的进度或结果。")
     print(f"本地状态文件：{state_path}")
+
+
+def pretty_recent_job_output(job: Dict[str, Any]) -> None:
+    print("已找到最近一个相关任务。")
+    print(f"当前状态：{job.get('status', '')}")
+    print(f"任务摘要：{job.get('prompt', '')}")
+    print(f"本地状态文件：{job.get('state_path', '')}")
 
 
 def poll_until_terminal(
@@ -576,6 +604,23 @@ def cmd_check_job(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_find_recent_job(args: argparse.Namespace) -> int:
+    statuses = set(args.statuses.split(",")) if args.statuses else None
+    job = find_latest_job(
+        registry_path=args.registry_path,
+        statuses=statuses,
+        prompt_keyword=args.prompt_keyword,
+    )
+    if not job:
+        print(json.dumps({"job": None}, ensure_ascii=False, indent=2))
+        return 0
+    if args.json:
+        print(json.dumps({"job": job}, ensure_ascii=False, indent=2))
+    else:
+        pretty_recent_job_output(job)
+    return 0
+
+
 def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", help="覆盖 RACCOON_API_HOST")
     parser.add_argument("--token", help="覆盖 RACCOON_API_TOKEN")
@@ -622,6 +667,13 @@ def main() -> int:
     check_job.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
     check_job.set_defaults(func=cmd_check_job)
 
+    find_recent = subparsers.add_parser("find-recent-job", help="查找最近的相关任务")
+    find_recent.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
+    find_recent.add_argument("--statuses", help="逗号分隔的状态过滤，如 queued,running,waiting_user_input")
+    find_recent.add_argument("--prompt-keyword", default="")
+    find_recent.add_argument("--json", action="store_true")
+    find_recent.set_defaults(func=cmd_find_recent_job)
+
     normalize = subparsers.add_parser("normalize-category", help="归一化分类值")
     normalize.add_argument("kind", choices=["role", "scene", "audience"])
     normalize.add_argument("value")
@@ -650,7 +702,7 @@ def main() -> int:
     try:
         return args.func(args)
     except APIError as exc:
-        stderr(f"错误: {format_limit_error(exc.message)}")
+        stderr(f"错误: {format_api_error(exc)}")
         return 1
     except FileNotFoundError as exc:
         stderr(f"错误: 找不到文件: {exc}")

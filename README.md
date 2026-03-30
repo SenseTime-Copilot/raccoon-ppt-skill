@@ -97,6 +97,8 @@ python3 scripts/main.py reply-job --job-id job_xxx --answer "重点介绍自注�
 python3 scripts/main.py list-jobs
 
 python3 scripts/main.py check-job --state-path ./output/jobs/job_xxx.json
+
+python3 scripts/main.py find-recent-job --statuses queued,running,waiting_user_input
 ```
 
 ## 推荐的 OpenClaw 触发话术
@@ -125,8 +127,8 @@ python3 scripts/main.py check-job --state-path ./output/jobs/job_xxx.json
 - 不一次问太多
 - 优先套用已有稳定枚举
 - 实在不完全匹配时，先选最接近的已有分类
-- 仍然无法匹配时，由 skill 内部自动生成一个贴近语义的分类标签
-- 如需保留额外语义，再把补充说明吸收到 `prompt`
+- 仍然无法直接匹配时，继续通过前置对话收敛到最接近的稳定分类
+- 如需保留额外语义，把补充说明吸收到 `prompt`
 
 ## 当前状态机
 
@@ -159,6 +161,7 @@ Authorization: Bearer $RACCOON_API_TOKEN
 - 还没有做真实环境的端到端联调
 - 目前只实现最小闭环，不包含结构化 `*_other_detail`
 - 当前脚本已支持任务续跑，但”从自然语言自动推断 role/scene/audience”仍主要依赖宿主模型，不在脚本里做复杂规则解析
+- 当前版本不再默认生成新的内部分类值，未匹配稳定枚举时应先继续前置收集
 - “任务已受理后保留本地索引并稍后查看”的模式已实现，但还没用真实长耗时任务验证
 
 ## 长任务建议
@@ -167,6 +170,14 @@ Authorization: Bearer $RACCOON_API_TOKEN
 - 但创建或回复后的前置处理通常最多约 2 分钟，因此更适合采用“前台观察约 2 分钟 + 本地留存任务记录 + 用户稍后回来查看”的模式。
 - 当前脚本会保留本地任务索引，方便后续继续查看，不需要把内部 `job_id` 直接暴露给终端用户。
 - 如果服务端返回“当前有多个任务执行中”的业务错误，应直接提示用户稍后再试，不要继续重复建单。
+- 当用户回来问“我的 PPT 好了吗”时，优先从本地任务索引里找最近未完成任务，再继续查询。
+
+## OpenClaw 接入建议
+
+- 用户首次发起生成时，调用 `generate`。
+- 如果 2 分钟内没有终态结果，就返回“任务已受理，稍后可继续查看”。
+- 用户后续回来询问进度时，优先调用 `find-recent-job --statuses queued,running,waiting_user_input` 找最近任务，再调用 `check-job`。
+- 如果命中任务上限类业务错误，直接提示用户已有多个任务执行中，不要重复重试建单。
 
 ## 参考文档
 

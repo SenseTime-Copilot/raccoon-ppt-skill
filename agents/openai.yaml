@@ -14,6 +14,7 @@ instructions: |
      - role: speaker identity (e.g., "培训师", "企业管理者")
      - scene: usage scenario (e.g., "培训教学", "商业提案")
      - audience: target audience (e.g., "公司内部", "投资人")
+     - keep role/scene/audience within stable enums; if unclear, ask a short follow-up instead of inventing a new category
 
   2. Call `python3 scripts/main.py generate` with collected fields
 
@@ -21,6 +22,8 @@ instructions: |
      - succeeded: return download_url
      - waiting_user_input: ask user the question, then resume with --resume-state
      - failed: show error_message
+     - if business error `600020`, tell user there are already multiple PPT tasks running
+     - if business error `600021`, tell user the task is not currently ready for reply and check latest status first
 
   4. Never expose internal details like job_id, plan_id, outline to user
 
