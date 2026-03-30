@@ -44,12 +44,12 @@ metadata:
 
 1. 只以”生成 PPT 任务”的语义和用户交互，不暴露内部实现细节，如 `job_id`、`plan_id`、`ugc_type`、`outline`、`page`、`pptjson`、内部阶段名。
 2. 优先使用 skill 自带脚本，不要现场重写复杂 `curl` 或临时 Python 请求。
-3. 自动推断 `role`、`scene`、`audience`；如果脚本返回归类错误，从错误信息中提取可用值，用自然语言问用户选择哪一个。
+3. 自动推断 `role`、`scene`、`audience`；如果无法确定，用自然语言问用户。
 4. `waiting_user_input` 是正常业务态，不是错误。要把服务端 `question` 转成自然语言继续问用户。
 5. 创建或回复任务后使用默认的 short 模式（约 2 分钟观察），不要让用户在对话中长时间等待。
 6. 当任务成功时，直接返回下载链接；当任务失败时，直接展示可给用户看的失败原因。
 7. 仅在用户当前请求明确要你新建整套 PPT 时，优先执行远程 API 调用；继续回答 PPT 补充问题、查询已有 PPT 任务进度或结果，属于次级使用场景。Skill 被加载不等于可以自动调用接口。
-8. 前置对话应优先把用户表达归并到已有稳定枚举；如果无法自动归类，用自然语言问用户明确选择。
+8. role/scene/audience 优先使用稳定枚举，如果用户表达不在枚举内，直接使用用户的原始输入（接口无限制）。
 9. 任务状态会自动保存，继续任务时优先使用 `find-recent-job` 查找最近的 `waiting_user_input` 任务，而不是要求用户提供状态文件路径。
 
 ## 环境变量
@@ -96,27 +96,19 @@ export RACCOON_API_TOKEN="your-token"
 
 最小输入字段只有 4 个：
 
-- `prompt`
-- `role`
-- `scene`
-- `audience`
+- `prompt` - 用户要做什么 PPT
+- `role` - 讲述者身份（不超过 10 字）
+- `scene` - 使用场景（不超过 10 字）
+- `audience` - 目标受众（不超过 10 字）
 
 执行规则：
 
 1. 优先从用户原话中推断 `role`、`scene`、`audience`。
-2. 如果只缺 1 项，只问这一项。
-3. 如果缺多项，先问最影响任务语义的一项，优先级通常是 `scene` -> `audience` -> `role`。
-4. 优先把用户表达归并到已有稳定枚举，不把分类系统本身暴露给用户。
-5. 如用户表达与稳定枚举不完全一致，也先映射到最接近的已有分类。例如“创业者”可先归并到 `企业管理者（CEO/总监/经理）`，“行业分享”可先归并到 `学术演讲` 或 `商业提案` 中更接近的一项。
-6. 如果现有稳定枚举都不合适，先继续通过自然语言追问，把用户意图收敛到最接近的稳定枚举后再创建任务。
-7. 如仍有额外语义需要保留，把细节吸收到 `prompt` 中，不要发明新的分类值。
-8. 不主动向用户解释内部 schema，只用自然语言问“你打算以什么身份来讲”“主要给谁看”“用于什么场景”。
+2. 如果缺失，用自然语言问用户（例如”你打算以什么身份来讲？”）。
+3. 优先使用稳定枚举值，如果用户表达不在枚举内，直接使用用户输入（接口无限制）。
+4. 每个字段不超过 10 个字符。
 
-稳定枚举和接口细节见：
-
-- [references/CHEATSHEET.md](references/CHEATSHEET.md)
-- [references/API_REFERENCE.md](references/API_REFERENCE.md)
-- [references/CATEGORY_MAPPING.md](references/CATEGORY_MAPPING.md)
+稳定枚举参考见：[references/CHEATSHEET.md](references/CHEATSHEET.md)
 
 ## 标准工作流
 
@@ -169,7 +161,7 @@ python3 scripts/main.py generate \
 - `waiting_user_input`：把问题转成自然语言追问用户，并保留本地 state 以便继续。
 - `failed`：原样透出 `error_message`；如果错误明显是参数问题，提醒用户补全或改写需求。
 - `canceled`：告诉用户任务已终止，需要重新发起。
-- role/scene/audience 仅使用稳定枚举；如无法匹配，继续通过前置对话收敛，不要在当前版本里自动生成新分类值。
+- role/scene/audience 优先使用稳定枚举；如果用户表达不在枚举内，直接使用用户输入（接口无限制）。
 
 ## 轮询规则
 

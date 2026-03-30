@@ -24,9 +24,9 @@ FINAL_STATUSES = {"succeeded", "failed", "canceled"}
 PENDING_STATUSES = {"queued", "running", "waiting_user_input"}
 DEFAULT_REGISTRY_PATH = "./output/job_registry.json"
 DEFAULT_INITIAL_WAIT = 3
-DEFAULT_POLL_INTERVAL = 5
-DEFAULT_SHORT_MAX_POLLS = 24
-DEFAULT_BLOCK_MAX_POLLS = 120
+DEFAULT_POLL_INTERVAL = 10
+DEFAULT_SHORT_MAX_POLLS = 36
+DEFAULT_BLOCK_MAX_POLLS = 180
 
 
 CATEGORY_OPTIONS = {
@@ -176,73 +176,29 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _match_alias(kind: str, raw: str, lowered: str) -> Optional[Dict[str, str]]:
-    aliases = CATEGORY_ALIASES[kind]
-    exact_matches = []
-    partial_matches = []
-
-    for alias, mapped in aliases.items():
-        alias_lower = alias.lower()
-        if lowered == alias_lower or raw == alias:
-            exact_matches.append((alias, mapped))
-        elif alias_lower in lowered or alias in raw:
-            partial_matches.append((alias, mapped))
-
-    if exact_matches:
-        exact_matches.sort(key=lambda item: len(item[0]), reverse=True)
-        best_length = len(exact_matches[0][0])
-        best = [item for item in exact_matches if len(item[0]) == best_length]
-        mapped_values = {mapped for _, mapped in best}
-        if len(mapped_values) == 1:
-            return {"value": best[0][1], "source": "alias"}
-        raise APIError(f"{kind} 存在歧义，请明确指定为以下之一：{' / '.join(sorted(mapped_values))}")
-
-    if partial_matches:
-        partial_matches.sort(key=lambda item: len(item[0]), reverse=True)
-        best_length = len(partial_matches[0][0])
-        best = [item for item in partial_matches if len(item[0]) == best_length]
-        mapped_values = {mapped for _, mapped in best}
-        if len(mapped_values) == 1:
-            return {"value": best[0][1], "source": "alias"}
-        raise APIError(f"{kind} 存在歧义，请明确指定为以下之一：{' / '.join(sorted(mapped_values))}")
-
-    return None
-
-
 def normalize_category(kind: str, value: str) -> Dict[str, str]:
+    """简化的分类归一化：优先使用稳定枚举，否则直接使用用户输入"""
     raw = (value or "").strip()
     if not raw:
         raise APIError(f"{kind} 不能为空")
 
-    options = CATEGORY_OPTIONS[kind]
-    lowered = raw.lower()
+    if len(raw) > 10:
+        raise APIError(f"{kind} 不能超过 10 个字符，当前为 {len(raw)} 个字符")
 
+    options = CATEGORY_OPTIONS[kind]
+
+    # 精确匹配稳定枚举
     if raw in options:
         return {"value": raw, "source": "exact"}
 
-    alias_match = _match_alias(kind, raw, lowered)
-    if alias_match:
-        return alias_match
+    # 简单 alias 映射（仅精确匹配）
+    aliases = CATEGORY_ALIASES[kind]
+    if raw in aliases:
+        return {"value": aliases[raw], "source": "alias"}
 
-    fuzzy_candidates = []
-    for option in options:
-        if raw in option:
-            fuzzy_candidates.append(option)
+    # 直接使用用户输入
+    return {"value": raw, "source": "passthrough"}
 
-    if len(fuzzy_candidates) == 1:
-        return {"value": fuzzy_candidates[0], "source": "fuzzy"}
-    if len(fuzzy_candidates) > 1:
-        fuzzy_candidates.sort(key=lambda option: abs(len(option) - len(raw)))
-        best_gap = abs(len(fuzzy_candidates[0]) - len(raw))
-        best = [option for option in fuzzy_candidates if abs(len(option) - len(raw)) == best_gap]
-        if len(best) == 1:
-            return {"value": best[0], "source": "fuzzy"}
-        raise APIError(f"{kind} 存在歧义，请明确指定为以下之一：{' / '.join(sorted(mapped_values))}")
-
-    options_text = " / ".join(options)
-    raise APIError(
-        f"{kind} 无法自动归类，请明确指定。可用值：{options_text}"
-    )
 
 
 class PPTClient:

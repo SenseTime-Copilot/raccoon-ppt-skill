@@ -181,4 +181,3 @@ Authorization: Bearer $RACCOON_API_TOKEN
 - [SKILL.md](./SKILL.md) - Skill 定义和使用规则
 - [references/API_REFERENCE.md](./references/API_REFERENCE.md) - 完整 API 文档
 - [references/CHEATSHEET.md](./references/CHEATSHEET.md) - API 快速参考
-- [references/CATEGORY_MAPPING.md](./references/CATEGORY_MAPPING.md) - 分类归并规则

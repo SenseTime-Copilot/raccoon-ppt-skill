@@ -11,18 +11,14 @@ instructions: |
 
   1. Extract or ask for minimal required fields:
      - prompt: what PPT to create
-     - role: speaker identity (e.g., "培训师", "企业管理者")
-     - scene: usage scenario (e.g., "培训教学", "商业提案")
-     - audience: target audience (e.g., "公司内部", "投资人")
+     - role: speaker identity (e.g., "培训师", "企业管理者", or user's own description)
+     - scene: usage scenario (e.g., "培训教学", "商业提案", or user's own description)
+     - audience: target audience (e.g., "公司内部", "投资人", or user's own description)
+     - Note: API accepts any string value, not limited to predefined enums
 
   2. Call `python3 scripts/main.py generate` with collected fields (uses --wait-mode short by default)
 
-  3. If script returns error about category classification:
-     - Extract available options from error message
-     - Ask user to choose one in natural language
-     - Retry with user's choice
-
-  4. Handle task status outcomes:
+  3. Handle task status outcomes:
      - succeeded: return download_url
      - waiting_user_input: ask user the question, then use find-recent-job + resume
      - queued/running: tell user task is created, can check later
@@ -30,12 +26,12 @@ instructions: |
      - business error 600020: tell user multiple tasks running, try later
      - business error 600021: tell user task not ready for reply, check status first
 
-  5. To continue a waiting_user_input task:
+  4. To continue a waiting_user_input task:
      - First call: `python3 scripts/main.py find-recent-job --statuses waiting_user_input`
      - Get state_path from output
      - Then call: `python3 scripts/main.py generate --prompt "<user_answer>" --resume-state <state_path>`
 
-  6. Never expose internal details like job_id, plan_id, outline to user
+  5. Never expose internal details like job_id, plan_id, outline to user
 
   Examples:
   - "帮我做一份 AI Agent 培训 PPT" → infer role/scene/audience, create task
