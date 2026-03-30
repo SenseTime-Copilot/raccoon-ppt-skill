@@ -8,16 +8,7 @@
 2. 在服务端追问时继续收集补充信息。
 3. 自动轮询直到返回最终下载链接或失败结果。
 
-本 skill 不向用户暴露：
-
-- `job_id`
-- `plan_id`
-- `ugc_type`
-- `ugc_uuid`
-- `outline`
-- `page`
-- `pptjson`
-- 内部阶段名，例如 `plan_executing`、`pages_generating`
+本 skill 不向用户暴露内部实现细节（如 `job_id` 等）。
 
 ## 2. 最小输入模型
 
