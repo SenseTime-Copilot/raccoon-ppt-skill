@@ -46,8 +46,9 @@ metadata:
 2. 优先使用 skill 自带脚本，不要现场重写复杂 `curl` 或临时 Python 请求。
 3. 自动推断 `role`、`scene`、`audience`；如果无法确定，用自然语言问用户。
 4. `waiting_user_input` 是正常业务态，不是错误。要把服务端 `question` 转成自然语言继续问用户。
-5. 创建或回复任务后使用默认的 short 模式（约 2 分钟观察），不要让用户在对话中长时间等待。
-6. 当任务成功时，直接返回下载链接；当任务失败时，直接展示可给用户看的失败原因。
+5. 创建任务和回复补充问题的接口本身需要约 2-3 分钟返回（这是正常的接口特性）。返回后立即告诉用户"任务已创建，预计 10-120 分钟完成"。
+6. 定期使用 `check-job` 或 `list-jobs` 检查任务进度，当状态变为 succeeded 时通知用户并提供下载链接。
+7. 当任务失败时，直接展示可给用户看的失败原因。
 7. 仅在用户当前请求明确要你新建整套 PPT 时，优先执行远程 API 调用；继续回答 PPT 补充问题、查询已有 PPT 任务进度或结果，属于次级使用场景。Skill 被加载不等于可以自动调用接口。
 8. role/scene/audience 优先使用稳定枚举，如果用户表达不在枚举内，直接使用用户的原始输入（接口无限制）。
 9. 任务状态会自动保存，继续任务时优先使用 `find-recent-job` 查找最近的 `waiting_user_input` 任务，而不是要求用户提供状态文件路径。
@@ -56,13 +57,12 @@ metadata:
 
 执行前必须检查：
 
-- `RACCOON_API_HOST`
-- `RACCOON_API_TOKEN`
+- `RACCOON_API_TOKEN`（必需）
+- `RACCOON_API_HOST`（可选，默认为 https://xiaohuanxiong.com）
 
 缺失时提示用户设置：
 
 ```bash
-export RACCOON_API_HOST="https://your-openapi-host"
 export RACCOON_API_TOKEN="your-token"
 ```
 
@@ -96,17 +96,16 @@ export RACCOON_API_TOKEN="your-token"
 
 最小输入字段只有 4 个：
 
-- `prompt` - 用户要做什么 PPT
-- `role` - 讲述者身份（不超过 10 字）
-- `scene` - 使用场景（不超过 10 字）
-- `audience` - 目标受众（不超过 10 字）
+- `prompt` - 用户要做什么 PPT（1-2000 字）
+- `role` - 讲述者身份（建议不超过 20 字）
+- `scene` - 使用场景（建议不超过 20 字）
+- `audience` - 目标受众（建议不超过 20 字）
 
 执行规则：
 
 1. 优先从用户原话中推断 `role`、`scene`、`audience`。
 2. 如果缺失，用自然语言问用户（例如”你打算以什么身份来讲？”）。
-3. 优先使用稳定枚举值，如果用户表达不在枚举内，直接使用用户输入（接口无限制）。
-4. 每个字段不超过 10 个字符。
+3. 优先使用稳定枚举值，如果用户表达不在枚举内，直接使用用户输入（服务端不做强校验）。
 
 稳定枚举参考见：[references/CHEATSHEET.md](references/CHEATSHEET.md)
 
@@ -130,8 +129,8 @@ python3 scripts/main.py generate \
 ```
 
 参数说明：
-- `--wait-mode short`（默认）：前台观察约 2 分钟，适合长任务
-- `--wait-mode block`：持续轮询直到任务完成或超时（约 10 分钟），适合快速任务
+- `--wait-mode short`（默认）：前台观察约 1 分钟，适合 OpenClaw 快速响应
+- `--wait-mode block`：持续轮询直到任务完成或超时（约 30 分钟），适合手动调试
 
 ### 3. 如果当前轮到用户回答补充问题
 
