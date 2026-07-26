@@ -1,37 +1,67 @@
 #!/usr/bin/env python3
 
 import argparse
-from datetime import datetime, timezone
-import fcntl
 import json
 import os
 import sys
-import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib import error, request
 
 
 class APIError(Exception):
-    def __init__(self, message: str, code: Optional[int] = None):
+    def __init__(
+        self,
+        message: str,
+        code: Optional[Any] = None,
+        detail: Optional[Any] = None,
+        outcome_unknown: bool = False,
+    ):
         super().__init__(message)
         self.message = message
         self.code = code
+        self.detail = detail
+        self.outcome_unknown = outcome_unknown
 
 
-FINAL_STATUSES = {"succeeded", "failed", "canceled"}
-PENDING_STATUSES = {"queued", "running", "waiting_user_input"}
-DEFAULT_REGISTRY_PATH = "./output/job_registry.json"
-DEFAULT_INITIAL_WAIT = 0
-DEFAULT_POLL_INTERVAL = 10
-DEFAULT_SHORT_MAX_POLLS = 0
-DEFAULT_BLOCK_MAX_POLLS = 180
+AGENT_TYPE = "open_chat_ppt_agent"
+INTERCEPT_ASK_TYPE = "select_mode"
+STOPPED_STATUSES = {"idle", "terminated", "paused", "error"}
+STOP_CONFIRMED_STATUSES = {"idle", "terminated", "paused"}
+SESSION_STATUSES = {
+    "running",
+    "waiting_user_input",
+    "terminating",
+    "terminated",
+    "paused",
+    "idle",
+    "error",
+}
+EXPORT_STATUSES = {"not_created", "queued", "running", "succeeded", "failed"}
+DEFAULT_STATE_PATH = "./output/ppt_session_state.json"
+DEFAULT_ROLE = "企业管理者 (CEO/总监/经理)"
+DEFAULT_SCENE = "工作汇报"
+DEFAULT_AUDIENCE = "投资人"
+DEFAULT_PAGE_COUNT_DESC = "5分钟 (约5-10页)"
+# 会话状态的默认轮询间隔，单位为秒。
+DEFAULT_POLL_INTERVAL = 5
+# 完整生成流程的默认轮询次数：5 秒 × 720 次，最长约 1 小时。
+DEFAULT_MAX_POLLS = 720
+# stop 后确认任务停止的最大轮询次数：
+# 5 秒 × 24 次，最长约 2 分钟。
+DEFAULT_STOP_MAX_POLLS = 24
+# PPTX 导出任务的最大轮询次数：5 秒 × 120 次，最长约 10 分钟。
+DEFAULT_EXPORT_MAX_POLLS = 120
+# 未命中标准值或别名时，
+# 自定义 role、scene、audience 的最大字符数。
+MAX_CUSTOM_CATEGORY_LENGTH = 10
 
 
 CATEGORY_OPTIONS = {
     "role": [
-        "企业管理者（CEO/总监/经理）",
+        "企业管理者 (CEO/总监/经理)",
         "学生",
         "研究人员",
         "销售",
@@ -55,7 +85,7 @@ CATEGORY_OPTIONS = {
         "活动策划",
     ],
     "audience": [
-        "公司内部（上级/同事/下属）",
+        "公司内部",
         "外部客户",
         "投资人",
         "学生",
@@ -64,27 +94,22 @@ CATEGORY_OPTIONS = {
     ],
 }
 
-
 CATEGORY_ALIASES = {
     "role": {
-        "老板": "企业管理者（CEO/总监/经理）",
-        "高管": "企业管理者（CEO/总监/经理）",
-        "总监": "企业管理者（CEO/总监/经理）",
-        "经理": "企业管理者（CEO/总监/经理）",
-        "主管": "企业管理者（CEO/总监/经理）",
-        "创业者": "企业管理者（CEO/总监/经理）",
-        "创始人": "企业管理者（CEO/总监/经理）",
-        "联合创始人": "企业管理者（CEO/总监/经理）",
-        "学生": "学生",
+        "老板": "企业管理者 (CEO/总监/经理)",
+        "高管": "企业管理者 (CEO/总监/经理)",
+        "总监": "企业管理者 (CEO/总监/经理)",
+        "经理": "企业管理者 (CEO/总监/经理)",
+        "主管": "企业管理者 (CEO/总监/经理)",
+        "创业者": "企业管理者 (CEO/总监/经理)",
+        "创始人": "企业管理者 (CEO/总监/经理)",
+        "联合创始人": "企业管理者 (CEO/总监/经理)",
         "博士": "研究人员",
         "研究员": "研究人员",
         "科研": "研究人员",
         "学者": "研究人员",
-        "销售": "销售",
         "商务": "销售",
-        "市场": "市场",
         "市场运营": "市场",
-        "营销": "营销",
         "运营": "营销",
         "增长": "营销",
         "产品": "产品经理",
@@ -96,11 +121,8 @@ CATEGORY_ALIASES = {
         "授课": "教师",
         "培训": "培训师",
         "教练": "培训师",
-        "财务": "财务",
         "finance": "财务",
-        "会计": "会计",
         "出纳": "会计",
-        "行政": "行政",
         "助理": "行政",
         "hr": "人力资源",
         "hrbp": "人力资源",
@@ -140,19 +162,17 @@ CATEGORY_ALIASES = {
         "策划": "活动策划",
     },
     "audience": {
-        "内部": "公司内部（上级/同事/下属）",
-        "上级": "公司内部（上级/同事/下属）",
-        "同事": "公司内部（上级/同事/下属）",
-        "团队": "公司内部（上级/同事/下属）",
-        "员工": "公司内部（上级/同事/下属）",
+        "内部": "公司内部",
+        "上级": "公司内部",
+        "同事": "公司内部",
+        "团队": "公司内部",
+        "员工": "公司内部",
         "客户": "外部客户",
         "甲方": "外部客户",
         "合作伙伴": "外部客户",
         "渠道": "外部客户",
-        "投资人": "投资人",
         "投资机构": "投资人",
         "vc": "投资人",
-        "学生": "学生",
         "学员": "学生",
         "本科生": "学生",
         "研究生": "学生",
@@ -168,48 +188,140 @@ CATEGORY_ALIASES = {
 }
 
 
-def stderr(msg: str) -> None:
-    print(msg, file=sys.stderr)
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def stderr(message: str) -> None:
+    print(message, file=sys.stderr)
 
 
 def normalize_category(kind: str, value: str) -> Dict[str, str]:
-    """简化的分类归一化：优先使用稳定枚举，否则直接使用用户输入"""
+    """归一化标准中文值和常见别名，其他输入原样透传。"""
     raw = (value or "").strip()
     if not raw:
         raise APIError(f"{kind} 不能为空")
 
-    # 服务端不做强校验，但建议保持简短
-    if len(raw) > 20:
-        raise APIError(f"{kind} 建议不超过 20 个字符，当前为 {len(raw)} 个字符")
-
     options = CATEGORY_OPTIONS[kind]
-
-    # 精确匹配稳定枚举
     if raw in options:
         return {"value": raw, "source": "exact"}
 
-    # 简单 alias 映射（仅精确匹配）
     aliases = CATEGORY_ALIASES[kind]
     if raw in aliases:
         return {"value": aliases[raw], "source": "alias"}
 
-    # 直接使用用户输入
+    # 标准值和别名可能较长；仅限制未匹配的自定义输入。
+    if len(raw) > MAX_CUSTOM_CATEGORY_LENGTH:
+        raise APIError(
+            f"{kind} 不能超过 {MAX_CUSTOM_CATEGORY_LENGTH} 个字符，"
+            f"当前为 {len(raw)} 个字符"
+        )
+
     return {"value": raw, "source": "passthrough"}
 
+
+def save_state(state: Dict[str, Any], path: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def load_state(path: str) -> Dict[str, Any]:
+    state = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise APIError("状态文件根节点必须是对象")
+    return state
+
+
+def require_session_id(state: Dict[str, Any]) -> str:
+    session_id = state.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        if state.get("generation_state") in {
+            "session_creating",
+            "session_create_unknown",
+        }:
+            raise APIError(
+                "会话创建结果未知，当前无法自动恢复或安全重试"
+            )
+        raise APIError("状态文件缺少有效 session_id")
+    return session_id
+
+
+def guard_generate_start(state_path: str) -> None:
+    path = Path(state_path)
+    if not path.exists():
+        return
+    state = load_state(state_path)
+    if state.get("generation_state") in {
+        "session_creating",
+        "session_create_unknown",
+    }:
+        raise APIError(
+            "上一次会话创建结果未知，禁止自动重试；"
+            "请人工确认后处理"
+        )
+
+
+def valid_select_questions(questions: Any) -> bool:
+    if not isinstance(questions, list) or not questions:
+        return False
+    question_ids = set()
+    for question in questions:
+        if not isinstance(question, dict):
+            return False
+        question_id = question.get("id")
+        if not isinstance(question_id, str) or not question_id.strip():
+            return False
+        if question_id in question_ids:
+            return False
+        question_ids.add(question_id)
+        question_text = question.get("question")
+        if not isinstance(question_text, str) or not question_text.strip():
+            return False
+        raw_options = question.get("options", [])
+        if raw_options is None:
+            options = []
+        elif isinstance(raw_options, list):
+            options = raw_options
+        else:
+            return False
+        allow_free_text_value = question.get("allow_free_text", False)
+        if not isinstance(allow_free_text_value, bool):
+            return False
+        allow_free_text = allow_free_text_value
+        valid_options = all(
+            isinstance(option, dict)
+            and isinstance(option.get("label"), str)
+            and bool(option["label"].strip())
+            for option in options
+        )
+        if not valid_options or (not allow_free_text and not options):
+            return False
+    return True
+
+
+def should_intercept_waiting(status_data: Dict[str, Any]) -> bool:
+    if status_data.get("status") != "waiting_user_input":
+        return False
+    ask_info = status_data.get("ask_user_info")
+    if not isinstance(ask_info, dict):
+        return False
+    if ask_info.get("ask_type") != INTERCEPT_ASK_TYPE:
+        return False
+    return valid_select_questions(ask_info.get("questions"))
+
+
+def question_key(session_id: str, ask_info: Dict[str, Any]) -> str:
+    ids = [str(item.get("id", "")) for item in ask_info.get("questions", [])]
+    return f"{session_id}:{ask_info.get('ask_type', '')}:{','.join(ids)}"
 
 
 class PPTClient:
     REQUEST_TIMEOUT = 180
 
     def __init__(self, host: Optional[str] = None, token: Optional[str] = None):
-        self.host = (host or os.environ.get("RACCOON_API_HOST", "https://xiaohuanxiong.com")).rstrip("/")
+        self.host = (
+            host or os.environ.get("RACCOON_API_HOST", "https://xiaohuanxiong.com")
+        ).rstrip("/")
         self.token = token or os.environ.get("RACCOON_API_TOKEN", "")
-        if not self.host:
-            raise APIError("未设置 RACCOON_API_HOST")
         if not self.token:
             raise APIError("未设置 RACCOON_API_TOKEN")
 
@@ -217,529 +329,945 @@ class PPTClient:
     def base_url(self) -> str:
         return f"{self.host}/api/open/office/v2"
 
-    def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        url = f"{self.base_url}{path}"
-        body = None
+    def _request(
+        self, method: str, path: str, payload: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        has_side_effects = method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {
-            "Authorization": f"Bearer {self.token}",
+            "Authorization": f"Bearer {self.token.strip()}",
             "Accept": "application/json",
         }
         if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
-
-        req = request.Request(url, data=body, headers=headers, method=method)
+        req = request.Request(
+            f"{self.base_url}{path}", data=body, headers=headers, method=method
+        )
         try:
-            with request.urlopen(req, timeout=self.REQUEST_TIMEOUT) as resp:
-                raw = resp.read().decode("utf-8")
-        except TimeoutError as exc:
-            raise APIError(f"请求超时，请检查网络连接或稍后重试") from exc
+            with request.urlopen(req, timeout=self.REQUEST_TIMEOUT) as response:
+                raw = response.read().decode("utf-8")
         except error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            parsed_code = None
-            parsed_message = detail
+            outcome_unknown = has_side_effects and exc.code >= 500
             try:
-                body = json.loads(detail)
-                parsed_code = body.get("code")
-                parsed_message = body.get("message") or detail
+                parsed = json.loads(detail)
+                if not isinstance(parsed, dict):
+                    raise APIError(
+                        f"HTTP {exc.code}: {detail}",
+                        outcome_unknown=outcome_unknown,
+                    ) from exc
+                raise APIError(
+                    parsed.get("message") or detail,
+                    code=parsed.get("code"),
+                    detail=parsed.get("detail"),
+                    outcome_unknown=outcome_unknown,
+                ) from exc
             except json.JSONDecodeError:
-                pass
-
-            if exc.code in (502, 503, 504):
-                raise APIError(f"服务暂时不可用 (HTTP {exc.code})，请稍后重试", code=parsed_code) from exc
-            raise APIError(f"HTTP {exc.code}: {parsed_message}", code=parsed_code) from exc
-        except error.URLError as exc:
-            raise APIError(f"请求失败: {exc}") from exc
+                raise APIError(
+                    f"HTTP {exc.code}: {detail}",
+                    outcome_unknown=outcome_unknown,
+                ) from exc
+        except (error.URLError, TimeoutError, ConnectionError) as exc:
+            raise APIError(
+                f"请求失败: {exc}", outcome_unknown=True
+            ) from exc
+        except UnicodeDecodeError as exc:
+            raise APIError(
+                "响应不是合法 UTF-8",
+                outcome_unknown=has_side_effects,
+            ) from exc
 
         try:
-            data = json.loads(raw)
+            envelope = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise APIError(f"响应不是合法 JSON: {raw}") from exc
+            raise APIError(
+                "响应不是合法 JSON",
+                outcome_unknown=has_side_effects,
+            ) from exc
+        if not isinstance(envelope, dict) or "code" not in envelope:
+            raise APIError(
+                "响应缺少合法 envelope",
+                outcome_unknown=has_side_effects,
+            )
+        if envelope.get("code") != 0:
+            raise APIError(
+                envelope.get("message") or "请求失败",
+                code=envelope.get("code"),
+                detail=envelope.get("detail"),
+            )
+        data = envelope.get("data")
+        if data is None:
+            return {}
+        if not isinstance(data, dict):
+            raise APIError(
+                "响应 data 不是对象",
+                outcome_unknown=has_side_effects,
+            )
+        return data
 
-        if data.get("code") != 0:
-            code = data.get("code")
-            message = data.get("message") or "unknown error"
+    def create_session(self, title: str) -> Dict[str, Any]:
+        result = self._request(
+            "POST",
+            "/agent/sessions",
+            {"title": title.strip(), "agent_type": AGENT_TYPE},
+        )
+        session_id = result.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise APIError(
+                "创建会话响应缺少有效 session_id",
+                outcome_unknown=True,
+            )
+        return result
 
-            if code == 600020:
-                raise APIError("当前有多个 PPT 任务正在执行，请稍后再试", code=code)
-            elif code == 600021:
-                raise APIError("任务当前不可回复，请先查看最新状态", code=code)
-
-            raise APIError(message, code=code)
-        return data.get("data", {})
-
-    def create_job(self, prompt: str, role: str, scene: str, audience: str) -> Dict[str, Any]:
-        # 校验 prompt 长度（官方建议 1-2000 字）
-        prompt = prompt.strip()
-        if not prompt:
-            raise APIError("prompt 不能为空")
-        if len(prompt) > 2000:
-            raise APIError(f"prompt 不能超过 2000 个字符，当前为 {len(prompt)} 个字符")
-
+    def async_chat(
+        self, session_id: str, input_type: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
         return self._request(
             "POST",
-            "/ppt_jobs",
+            f"/agent/sessions/{session_id}/async_chat",
             {
-                "prompt": prompt,
-                "role": role,
-                "scene": scene,
-                "audience": audience,
+                "input_type": input_type,
+                "payload": payload,
+                "enable_web_search": True,
+                "enable_deep_research": True,
             },
         )
 
-    def get_job(self, job_id: str) -> Dict[str, Any]:
-        return self._request("GET", f"/ppt_jobs/{job_id}")
+    def get_session_status(self, session_id: str) -> Dict[str, Any]:
+        result = self._request("GET", f"/agent/sessions/{session_id}/status")
+        if result.get("status") not in SESSION_STATUSES:
+            raise APIError("会话状态响应缺少有效 status")
+        return result
 
-    def reply_job(self, job_id: str, answer: str) -> Dict[str, Any]:
-        return self._request("POST", f"/ppt_jobs/{job_id}/reply", {"answer": answer})
+    def stop_session(self, session_id: str) -> Dict[str, Any]:
+        return self._request("POST", f"/agent/sessions/{session_id}/stop")
 
+    def create_export_task(self, session_id: str) -> Dict[str, Any]:
+        result = self._request(
+            "POST", f"/agent/sessions/{session_id}/artifacts/ppt/export_task"
+        )
+        return validate_export_result(result)
 
-def normalize_state(data: Dict[str, Any], current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    state = dict(current or {})
-    for key in [
-        "prompt",
-        "role",
-        "scene",
-        "audience",
-        "job_id",
-        "status",
-        "question",
-        "download_url",
-        "error_message",
-    ]:
-        if key in data and data[key] is not None:
-            state[key] = data[key]
-    state.setdefault("question", "")
-    state.setdefault("download_url", "")
-    state.setdefault("error_message", "")
-    return state
+    def get_export_task(self, session_id: str) -> Dict[str, Any]:
+        result = self._request(
+            "GET", f"/agent/sessions/{session_id}/artifacts/ppt/export_task"
+        )
+        return validate_export_result(result)
 
 
-def save_state(state: Dict[str, Any], state_path: str) -> None:
-    path = Path(state_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def validate_export_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    status = result.get("status")
+    if status not in EXPORT_STATUSES:
+        raise APIError("导出任务响应缺少有效 status")
+    if status == "succeeded":
+        download_url = result.get("download_url")
+        if not isinstance(download_url, str) or not download_url.strip():
+            raise APIError("导出成功响应缺少有效 download_url")
+    if status == "failed":
+        error_message = result.get("error_message")
+        if not isinstance(error_message, str) or not error_message.strip():
+            result = dict(result)
+            result["error_message"] = "导出任务失败"
+    return result
 
 
-def load_state(state_path: str) -> Dict[str, Any]:
-    return json.loads(Path(state_path).read_text(encoding="utf-8"))
+def merge_status(state: Dict[str, Any], latest: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(state)
+    merged.update(latest)
+    if (
+        latest.get("status") != "waiting_user_input"
+        or "ask_user_info" not in latest
+    ):
+        merged.pop("ask_user_info", None)
+    if latest.get("status") != "idle" or "ppt_status" not in latest:
+        merged.pop("ppt_status", None)
+    if (
+        latest.get("status") != "idle"
+        or latest.get("ppt_status") != "failed"
+        or "ppt_last_message" not in latest
+    ):
+        merged.pop("ppt_last_message", None)
+    return merged
 
 
-def default_state_path(job_id: str) -> str:
-    return f"./output/jobs/{job_id}.json"
-
-
-def load_registry(registry_path: str) -> Dict[str, Any]:
-    path = Path(registry_path)
-    if not path.exists():
-        return {"jobs": []}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def save_registry(registry: Dict[str, Any], registry_path: str) -> None:
-    path = Path(registry_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
-        tmp.write(json.dumps(registry, ensure_ascii=False, indent=2) + "\n")
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
-
-
-def with_registry_lock(registry_path: str):
-    path = Path(registry_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(f"{path.name}.lock")
-    lock_file = lock_path.open("w", encoding="utf-8")
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-    return lock_file
-
-
-def upsert_registry_entry(state: Dict[str, Any], state_path: str, registry_path: str) -> None:
-    job_id = state.get("job_id", "")
-    if not job_id:
-        return
-
-    lock_file = with_registry_lock(registry_path)
-    try:
-        registry = load_registry(registry_path)
-        jobs = registry.setdefault("jobs", [])
-
-        entry = {
-            "job_id": job_id,
-            "status": state.get("status", ""),
-            "prompt": state.get("prompt", ""),
-            "role": state.get("role", ""),
-            "scene": state.get("scene", ""),
-            "audience": state.get("audience", ""),
-            "question": state.get("question", ""),
-            "download_url": state.get("download_url", ""),
-            "error_message": state.get("error_message", ""),
-            "state_path": state_path,
-            "updated_at": utc_now(),
-        }
-
-        for idx, item in enumerate(jobs):
-            if item.get("job_id") == job_id:
-                created_at = item.get("created_at", utc_now())
-                entry["created_at"] = created_at
-                jobs[idx] = entry
-                save_registry(registry, registry_path)
-                return
-
-        entry["created_at"] = utc_now()
-        jobs.append(entry)
-        save_registry(registry, registry_path)
-    finally:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        lock_file.close()
-
-
-def find_latest_job(
-    registry_path: str,
-    statuses: Optional[set[str]] = None,
-    prompt_keyword: str = "",
-) -> Optional[Dict[str, Any]]:
-    registry = load_registry(registry_path)
-    jobs = registry.get("jobs", [])
-    prompt_keyword = (prompt_keyword or "").strip()
-
-    def matched(job: Dict[str, Any]) -> bool:
-        if statuses and job.get("status") not in statuses:
-            return False
-        if prompt_keyword and prompt_keyword not in job.get("prompt", ""):
-            return False
-        return True
-
-    filtered = [job for job in jobs if matched(job)]
-    if not filtered:
-        return None
-    filtered.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
-    return filtered[0]
+def print_json(data: Dict[str, Any]) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def format_api_error(exc: APIError) -> str:
-    text = exc.message or "请求失败，请稍后再试。"
-    if exc.code == 600020:
-        return "当前有多个 PPT 任务仍在执行中，请稍后再试或稍后回来查看之前的任务结果。"
-    if exc.code == 600021:
-        return "当前这份 PPT 任务暂时不处于可补充信息状态，请先查看最新进度，再决定是否继续补充。"
-    if "未完成任务" in text or "任务数" in text or "上限" in text or "多个任务执行中" in text:
-        return "当前有多个 PPT 任务仍在执行中，请稍后再试或稍后回来查看之前的任务结果。"
-    return text
+    message = exc.message or "请求失败，请稍后再试。"
+    if exc.code is None:
+        return message
+    formatted = f"[code={exc.code}]{message}"
+    if exc.detail is None or exc.detail == "":
+        return formatted
+    if isinstance(exc.detail, str):
+        detail = exc.detail
+    else:
+        detail = json.dumps(exc.detail, ensure_ascii=False)
+    return f"{formatted}: {detail}"
 
 
-def pretty_output(state: Dict[str, Any], state_path: Optional[str] = None) -> None:
-    status = state.get("status", "")
-    if status == "succeeded":
-        print(f"PPT 已生成完成，可下载：{state.get('download_url', '')}")
-        return
-    if status == "waiting_user_input":
-        print("PPT 生成需要补充信息。")
-        print(f"请继续回答：{state.get('question', '').strip()}")
-        if state_path:
-            print(f"继续任务请使用本地状态文件：{state_path}")
-        return
-    if status == "failed":
-        print(f"PPT 生成失败：{state.get('error_message', '请稍后重试')}")
-        return
-    if status == "canceled":
-        print("PPT 任务已取消，请重新发起。")
-        return
-    print(json.dumps(state, ensure_ascii=False, indent=2))
+def clear_pending_answer(
+    state: Dict[str, Any], preserve_latest_question: bool = False
+) -> None:
+    if not preserve_latest_question:
+        state.pop("ask_user_info", None)
+    state.pop("pending_ask_user_info", None)
+    state.pop("pending_question_key", None)
 
 
-def pretty_pending_output(state: Dict[str, Any], state_path: str) -> None:
-    print("PPT 任务已受理。创建或回复后的前置处理通常会在 2 分钟内完成，但最终生成通常仍需要 30 分钟到 2 小时。")
-    print("当前先不阻塞等待结果。后续你可以让我继续查看这个任务的进度或结果。")
-    print(f"本地状态文件：{state_path}")
+def progress_snapshot(status: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "status": status.get("status"),
+        "is_finished": bool(status.get("is_finished")),
+        "ppt_status": status.get("ppt_status"),
+        "ppt_last_message": status.get("ppt_last_message"),
+    }
 
 
-def pretty_recent_job_output(job: Dict[str, Any]) -> None:
-    print("已找到最近一个相关任务。")
-    print(f"当前状态：{job.get('status', '')}")
-    print(f"任务摘要：{job.get('prompt', '')}")
-    print(f"本地状态文件：{job.get('state_path', '')}")
+def clear_resume_submission(state: Dict[str, Any]) -> None:
+    state.pop("resume_origin", None)
+    state.pop("pending_answers", None)
 
 
-def poll_until_terminal(
-    client: PPTClient,
-    state: Dict[str, Any],
-    poll_interval: int,
-    initial_wait: int,
-    max_polls: int,
-    raise_on_timeout: bool = True,
+def requires_ppt_followup(status: Dict[str, Any]) -> bool:
+    return bool(
+        status.get("status") == "idle"
+        and status.get("ppt_status") == "failed"
+        and isinstance(status.get("ppt_last_message"), str)
+        and status["ppt_last_message"].strip()
+    )
+
+
+def ppt_can_be_exported(status: Dict[str, Any]) -> bool:
+    return bool(
+        status.get("status") == "idle"
+        and status.get("ppt_status") == "success"
+    )
+
+
+def generate_submission_is_visible(status: Dict[str, Any]) -> bool:
+    current = status.get("status")
+    if current in {
+        "running",
+        "waiting_user_input",
+        "terminating",
+        "terminated",
+        "paused",
+        "error",
+    }:
+        return True
+    return current == "idle" and "ppt_status" in status
+
+
+def reconcile_query_state(
+    state: Dict[str, Any], latest: Dict[str, Any]
 ) -> Dict[str, Any]:
-    job_id = state.get("job_id", "")
-    if not job_id:
-        raise APIError("缺少 job_id，无法轮询")
-
-    if initial_wait > 0:
-        time.sleep(initial_wait)
-
-    for idx in range(max_polls):
-        latest = client.get_job(job_id)
-        state = normalize_state(latest, state)
-        status = state.get("status", "")
-        if status in FINAL_STATUSES or status == "waiting_user_input":
-            return state
-        if idx < max_polls - 1:
-            time.sleep(poll_interval)
-
-    if raise_on_timeout:
-        raise APIError("轮询超时，任务仍未结束")
+    current = latest.get("status")
+    origin = state.get("query_origin")
+    latest_snapshot = {
+        "status": current,
+        "ppt_status": latest.get("ppt_status"),
+        "ppt_last_message": latest.get("ppt_last_message"),
+    }
+    submission_visible = (
+        current
+        in {
+            "running",
+            "waiting_user_input",
+            "terminating",
+            "terminated",
+            "paused",
+            "error",
+        }
+        or current == "idle"
+        and (
+            latest.get("ppt_status") == "success"
+            or isinstance(origin, dict)
+            and latest_snapshot != origin
+        )
+    )
+    if (
+        state.get("query_state")
+        in {"querying", "query_failed", "query_unknown", "submitted"}
+        and submission_visible
+    ):
+        state["query_state"] = "submitted"
+        state.pop("pending_query", None)
+        state.pop("query_error", None)
+        state.pop("query_origin", None)
     return state
 
 
-def cmd_auth_check(_args: argparse.Namespace) -> int:
-    host = os.environ.get("RACCOON_API_HOST", "")
-    token = os.environ.get("RACCOON_API_TOKEN", "")
-    if not host:
-        stderr("错误: 未设置 RACCOON_API_HOST")
-        return 1
-    if not token:
-        stderr("错误: 未设置 RACCOON_API_TOKEN")
-        return 1
-    print(f"RACCOON_API_HOST={host}")
-    print(f"RACCOON_API_TOKEN=已设置({len(token)}字符)")
-    return 0
+def reconcile_resume_state(
+    state: Dict[str, Any], latest: Dict[str, Any]
+) -> Dict[str, Any]:
+    state = merge_status(state, latest)
+    origin = state.get("resume_origin")
+    latest_question_key = None
+    if should_intercept_waiting(latest):
+        latest_question_key = question_key(
+            state["session_id"], latest["ask_user_info"]
+        )
+    if (
+        state.get("intervention_state")
+        in {"resuming", "resume_unknown", "resume_submitted"}
+        and isinstance(origin, dict)
+        and progress_snapshot(latest) != origin.get("status_snapshot")
+        and (
+            latest_question_key is None
+            or latest_question_key != origin.get("question_key")
+        )
+    ):
+        clear_pending_answer(state, preserve_latest_question=True)
+        clear_resume_submission(state)
+        state.pop("resume_error", None)
+        state["intervention_state"] = "none"
+    return state
 
 
-def build_client(args: argparse.Namespace) -> PPTClient:
-    return PPTClient(host=args.host, token=args.token)
+def process_latest_session_state(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    stop_max_polls: int,
+) -> Dict[str, Any]:
+    if state.get("intervention_state") in {
+        "resuming",
+        "resume_unknown",
+        "resume_submitted",
+    }:
+        return state
+    if should_intercept_waiting(state):
+        return handle_waiting_intervention(
+            client,
+            state,
+            state_path,
+            poll_interval,
+            stop_max_polls,
+        )
+    return state
 
 
-def cmd_create_job(args: argparse.Namespace) -> int:
-    client = build_client(args)
-    role_info = normalize_category("role", args.role)
-    scene_info = normalize_category("scene", args.scene)
-    audience_info = normalize_category("audience", args.audience)
-    data = client.create_job(
-        args.prompt,
-        role_info["value"],
-        scene_info["value"],
-        audience_info["value"],
-    )
-    state = normalize_state(
-        {
-            "prompt": args.prompt,
-            "role": role_info["value"],
-            "scene": scene_info["value"],
-            "audience": audience_info["value"],
-            **data,
+def save_stop_recovery_state(
+    state: Dict[str, Any],
+    latest: Dict[str, Any],
+    state_path: str,
+) -> Dict[str, Any]:
+    state = merge_status(state, latest)
+    status = state.get("status")
+    if status in STOP_CONFIRMED_STATUSES:
+        state["intervention_state"] = "awaiting_answer"
+    elif should_intercept_waiting(state):
+        state["intervention_state"] = "stop_retryable"
+    elif status == "terminating":
+        state["intervention_state"] = "stop_unknown"
+    else:
+        clear_pending_answer(state)
+        state["intervention_state"] = "none"
+    save_state(state, state_path)
+    return state
+
+
+def handle_waiting_intervention(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    ask_info = state["ask_user_info"]
+    state["pending_ask_user_info"] = ask_info
+    state["pending_question_key"] = question_key(state["session_id"], ask_info)
+    state["intervention_state"] = "stopping"
+    save_state(state, state_path)
+
+    try:
+        client.stop_session(state["session_id"])
+    except APIError as exc:
+        try:
+            latest = client.get_session_status(state["session_id"])
+        except APIError as status_exc:
+            state["intervention_state"] = "stop_unknown"
+            save_state(state, state_path)
+            raise APIError(
+                "停止结果未知，请先查询会话状态，"
+                "暂时不要向用户提问"
+            ) from status_exc
+        state = save_stop_recovery_state(state, latest, state_path)
+        if state.get("intervention_state") in {"awaiting_answer", "none"}:
+            if state.get("status") != "error":
+                return state
+        raise exc
+
+    try:
+        state = wait_until_stopped(
+            client, state, poll_interval, max_polls
+        )
+    except APIError as exc:
+        try:
+            latest = client.get_session_status(state["session_id"])
+        except APIError as status_exc:
+            state["intervention_state"] = "stop_unknown"
+            save_state(state, state_path)
+            raise APIError(
+                "停止结果未知，请先查询会话状态，"
+                "暂时不要向用户提问"
+            ) from status_exc
+        state = save_stop_recovery_state(state, latest, state_path)
+        if state.get("intervention_state") == "awaiting_answer":
+            return state
+        raise exc
+
+    state["intervention_state"] = "awaiting_answer"
+    save_state(state, state_path)
+    return state
+
+
+def poll_session(
+    client: PPTClient,
+    state: Dict[str, Any],
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    session_id = state.get("session_id")
+    if not session_id:
+        raise APIError("缺少 session_id")
+    for index in range(max_polls):
+        latest = client.get_session_status(session_id)
+        state = merge_status(state, latest)
+        status = state.get("status")
+        if should_intercept_waiting(state):
+            return state
+        # 非 select_mode（含未知、缺失或结构无效）
+        # 默认放过并继续轮询。
+        if status in STOPPED_STATUSES or state.get("is_finished"):
+            return state
+        if index < max_polls - 1 and poll_interval:
+            time.sleep(poll_interval)
+    return state
+
+
+def wait_until_stopped(
+    client: PPTClient, state: Dict[str, Any], poll_interval: int, max_polls: int
+) -> Dict[str, Any]:
+    for index in range(max_polls):
+        latest = client.get_session_status(state["session_id"])
+        state = merge_status(state, latest)
+        if state.get("status") in STOP_CONFIRMED_STATUSES:
+            return state
+        if state.get("status") == "error":
+            raise APIError("任务执行失败，无法进入用户回答状态")
+        if index < max_polls - 1 and poll_interval:
+            time.sleep(poll_interval)
+    raise APIError("停止任务超时，未向用户发起提问")
+
+
+def validate_answers(
+    answers: Any, ask_info: Dict[str, Any]
+) -> list[Dict[str, Any]]:
+    questions = ask_info.get("questions")
+    if not valid_select_questions(questions):
+        raise APIError("服务端返回的选择问题结构无效")
+    if not isinstance(answers, list) or not answers:
+        raise APIError("answers 必须是非空数组")
+
+    question_map = {question["id"]: question for question in questions}
+    normalized: list[Dict[str, Any]] = []
+    seen_ids = set()
+    for item in answers:
+        if not isinstance(item, dict):
+            raise APIError("answers 中的每一项必须是对象")
+        question_id = item.get("question_id")
+        if not isinstance(question_id, str) or question_id not in question_map:
+            raise APIError("answers 包含未知 question_id")
+        if question_id in seen_ids:
+            raise APIError("同一 question_id 不能重复回答")
+        answer = item.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise APIError("答案不能为空")
+
+        question = question_map[question_id]
+        labels = [
+            option["label"].strip()
+            for option in question.get("options", [])
+        ]
+        option = item.get("option")
+        if option is not None and (
+            not isinstance(option, str) or option.strip() not in labels
+        ):
+            raise APIError("答案包含无效 option")
+        selected = option.strip() if isinstance(option, str) else None
+        if not question.get("allow_free_text"):
+            selected = selected or (
+                answer.strip() if answer.strip() in labels else None
+            )
+            if selected is None:
+                raise APIError("答案必须匹配服务端提供的选项")
+
+        result: Dict[str, Any] = {
+            "question_id": question_id,
+            "answer": answer.strip(),
         }
+        if selected:
+            result["option"] = selected
+        normalized.append(result)
+        seen_ids.add(question_id)
+
+    if seen_ids != set(question_map):
+        raise APIError("answers 必须回答当前全部问题")
+    return normalized
+
+
+def parse_answers_json(
+    raw: Any, ask_info: Dict[str, Any]
+) -> list[Dict[str, Any]]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise APIError("--answers-json 不能为空")
+    try:
+        answers = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise APIError("--answers-json 不是合法 JSON") from exc
+    return validate_answers(answers, ask_info)
+
+
+def build_answers(ask_info: Dict[str, Any], answer: Any) -> list[Dict[str, Any]]:
+    questions = ask_info.get("questions")
+    if not isinstance(questions, list) or not questions:
+        raise APIError("服务端返回的选择问题结构无效")
+    if len(questions) != 1:
+        raise APIError(
+            "当前有多个选择问题，"
+            "请使用 --answers-json 提交结构化答案"
+        )
+    return validate_answers(
+        [{"question_id": questions[0].get("id"), "answer": answer}],
+        ask_info,
     )
-    print(json.dumps(state, ensure_ascii=False, indent=2))
-    return 0
 
 
-def cmd_poll_job(args: argparse.Namespace) -> int:
-    client = build_client(args)
-    state = normalize_state({"job_id": args.job_id})
-    state = poll_until_terminal(client, state, args.poll_interval, args.initial_wait, args.max_polls)
-    print(json.dumps(state, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_reply_job(args: argparse.Namespace) -> int:
-    client = build_client(args)
-    data = client.reply_job(args.job_id, args.answer)
-    state = normalize_state({"job_id": args.job_id, **data})
-    print(json.dumps(state, ensure_ascii=False, indent=2))
-    return 0
+def build_ppt_query_payload(
+    prompt: str,
+    role: str,
+    scene: str,
+    audience: str,
+    page_count_desc: str,
+) -> Dict[str, Any]:
+    return {
+        "input": prompt,
+        "ppt_params": {
+            "ppt_mode": "html",
+            "role": role,
+            "scene": scene,
+            "audience": audience,
+            "page_count_desc": page_count_desc,
+        },
+    }
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    client = build_client(args)
-    state_path = args.state_path
-    registry_path = args.registry_path
-    if args.resume_state:
-        state = load_state(args.resume_state)
-        state_path = args.resume_state
-        answer = args.prompt.strip()
-        if not answer:
-            raise APIError("继续任务时，--prompt 需要填写用户对补充问题的回答")
-        if state.get("status") != "waiting_user_input":
-            raise APIError("当前状态不是 waiting_user_input，不能继续回复")
-        data = client.reply_job(state["job_id"], answer)
-        state = normalize_state({"prompt": answer, **data}, state)
-    else:
-        missing = [name for name in ["prompt", "role", "scene", "audience"] if not getattr(args, name)]
-        if missing:
-            raise APIError(f"缺少创建任务所需字段: {', '.join(missing)}")
-        role_info = normalize_category("role", args.role)
-        scene_info = normalize_category("scene", args.scene)
-        audience_info = normalize_category("audience", args.audience)
-        data = client.create_job(
-            args.prompt,
-            role_info["value"],
-            scene_info["value"],
-            audience_info["value"],
+    prompt = str(args.prompt or "").strip()
+    if not prompt:
+        raise APIError("prompt 不能为空")
+    guard_generate_start(args.state_path)
+    client = PPTClient(args.host, args.token)
+    role = normalize_category("role", args.role)["value"]
+    scene = normalize_category("scene", args.scene)["value"]
+    audience = normalize_category("audience", args.audience)["value"]
+    title = args.title or prompt[:40]
+    state = {
+        "prompt": prompt,
+        "title": title,
+        "state_path": args.state_path,
+        "client_request_id": str(uuid.uuid4()),
+        "generation_state": "session_creating",
+    }
+    save_state(state, args.state_path)
+    try:
+        created = client.create_session(title)
+    except APIError as exc:
+        state["generation_state"] = (
+            "session_create_unknown"
+            if exc.outcome_unknown
+            else "session_create_failed"
         )
-        state = normalize_state(
-            {
-                "prompt": args.prompt,
-                "role": role_info["value"],
-                "scene": scene_info["value"],
-                "audience": audience_info["value"],
-                **data,
-            }
-        )
-        if state.get("job_id") and args.state_path == "./output/ppt_job_state.json":
-            state_path = default_state_path(state["job_id"])
-
-    status = state.get("status", "")
-    if status not in FINAL_STATUSES and status != "waiting_user_input":
-        max_polls = args.max_polls
-        if args.wait_mode == "block" and max_polls == DEFAULT_SHORT_MAX_POLLS:
-            max_polls = DEFAULT_BLOCK_MAX_POLLS
-        if args.wait_mode == "block":
-            state = poll_until_terminal(
-                client,
-                state,
-                args.poll_interval,
-                args.initial_wait,
-                max_polls,
-                raise_on_timeout=True,
-            )
-        else:
-            state = poll_until_terminal(
-                client,
-                state,
-                args.poll_interval,
-                args.initial_wait,
-                max_polls,
-                raise_on_timeout=False,
-            )
-
-    save_state(state, state_path)
-    upsert_registry_entry(state, state_path, registry_path)
-    if state.get("status") in {"queued", "running"} and args.wait_mode == "short":
-        pretty_pending_output(state, state_path)
-    else:
-        pretty_output(state, state_path)
-    return 0
-
-
-def cmd_list_jobs(args: argparse.Namespace) -> int:
-    registry = load_registry(args.registry_path)
-    jobs = registry.get("jobs", [])
-    if args.status:
-        jobs = [job for job in jobs if job.get("status") == args.status]
-    print(json.dumps({"jobs": jobs}, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_check_job(args: argparse.Namespace) -> int:
-    client = build_client(args)
-    if args.state_path:
-        state = load_state(args.state_path)
-    elif args.job_id:
-        state = {"job_id": args.job_id}
-    else:
-        raise APIError("需要提供 --state-path 或 --job-id")
-
-    latest = client.get_job(state["job_id"])
-    state = normalize_state(latest, state)
-    state_path = args.state_path or default_state_path(state["job_id"])
-    save_state(state, state_path)
-    upsert_registry_entry(state, state_path, args.registry_path)
-    pretty_output(state, state_path)
-    return 0
-
-
-def cmd_find_recent_job(args: argparse.Namespace) -> int:
-    statuses = set(args.statuses.split(",")) if args.statuses else None
-    job = find_latest_job(
-        registry_path=args.registry_path,
-        statuses=statuses,
-        prompt_keyword=args.prompt_keyword,
+        state["generation_error"] = format_api_error(exc)
+        save_state(state, args.state_path)
+        raise
+    state.update(created)
+    state["generation_state"] = "session_created"
+    state.pop("generation_error", None)
+    save_state(state, args.state_path)
+    payload = build_ppt_query_payload(
+        prompt,
+        role,
+        scene,
+        audience,
+        args.page_count_desc,
     )
-    if not job:
-        print(json.dumps({"job": None}, ensure_ascii=False, indent=2))
-        return 0
-    if args.json:
-        print(json.dumps({"job": job}, ensure_ascii=False, indent=2))
+    state["generation_state"] = "submitting"
+    save_state(state, args.state_path)
+    try:
+        response = client.async_chat(
+            state["session_id"], "ppt_query", payload
+        )
+    except APIError as exc:
+        state["generation_state"] = (
+            "generate_unknown"
+            if exc.outcome_unknown
+            else "generate_failed"
+        )
+        state["generation_error"] = format_api_error(exc)
+        save_state(state, args.state_path)
+        raise
+    state = merge_status(state, response)
+    state["generation_state"] = "submitted"
+    state.pop("generation_error", None)
+    save_state(state, args.state_path)
+    state = poll_session(client, state, args.poll_interval, args.max_polls)
+
+    state = process_latest_session_state(
+        client,
+        state,
+        args.state_path,
+        args.poll_interval,
+        args.stop_max_polls,
+    )
+
+    save_state(state, args.state_path)
+    print_json(state)
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    client = PPTClient(args.host, args.token)
+    state = load_state(args.state_path)
+    require_session_id(state)
+    ask_info = state.get("pending_ask_user_info")
+    if state.get("intervention_state") != "awaiting_answer" or not isinstance(
+        ask_info, dict
+    ):
+        raise APIError("当前没有可回答的 select_mode 问题")
+    if args.answers_json is not None:
+        answers = parse_answers_json(args.answers_json, ask_info)
     else:
-        pretty_recent_job_output(job)
+        answers = build_answers(ask_info, args.answer)
+    state["resume_origin"] = {
+        "status_snapshot": progress_snapshot(state),
+        "question_key": state.get("pending_question_key"),
+    }
+    state["pending_answers"] = answers
+    state["intervention_state"] = "resuming"
+    state.pop("resume_error", None)
+    save_state(state, args.state_path)
+    try:
+        response = client.async_chat(
+            state["session_id"], "ask_user_answer", {"answers": answers}
+        )
+    except APIError as exc:
+        state["resume_error"] = format_api_error(exc)
+        if not exc.outcome_unknown:
+            try:
+                latest = client.get_session_status(state["session_id"])
+                state = merge_status(state, latest)
+            except APIError:
+                pass
+            state["intervention_state"] = "awaiting_answer"
+            clear_resume_submission(state)
+            save_state(state, args.state_path)
+            raise
+
+        state["intervention_state"] = "resume_unknown"
+        save_state(state, args.state_path)
+        try:
+            latest = client.get_session_status(state["session_id"])
+        except APIError as status_exc:
+            raise APIError(
+                "答案提交结果未知，请先查询会话状态，"
+                "暂时不要重复提交"
+            ) from status_exc
+
+        state = reconcile_resume_state(state, latest)
+        save_state(state, args.state_path)
+        if state.get("intervention_state") == "resume_unknown":
+            raise APIError(
+                "答案提交结果未知，请先查询会话状态，"
+                "暂时不要重复提交"
+            ) from exc
+    else:
+        state = merge_status(state, response)
+        state["intervention_state"] = "resume_submitted"
+        state.pop("resume_error", None)
+        save_state(state, args.state_path)
+        try:
+            latest = client.get_session_status(state["session_id"])
+        except APIError as status_exc:
+            raise APIError(
+                "答案已提交，等待状态确认；暂时不要重复提交"
+            ) from status_exc
+
+        state = reconcile_resume_state(state, latest)
+        save_state(state, args.state_path)
+
+    if state.get("status") == "running":
+        state = poll_session(client, state, args.poll_interval, args.max_polls)
+    state = process_latest_session_state(
+        client,
+        state,
+        args.state_path,
+        args.poll_interval,
+        getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
+    )
+
+    save_state(state, args.state_path)
+    print_json(state)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    client = PPTClient(args.host, args.token)
+    state = load_state(args.state_path)
+    require_session_id(state)
+    latest = client.get_session_status(state["session_id"])
+    if (
+        state.get("generation_state") in {"submitting", "generate_unknown"}
+        and generate_submission_is_visible(latest)
+    ):
+        state["generation_state"] = "submitted"
+    state = reconcile_query_state(state, latest)
+    intervention_state = state.get("intervention_state")
+    if intervention_state in {
+        "resuming",
+        "resume_unknown",
+        "resume_submitted",
+    }:
+        state = reconcile_resume_state(state, latest)
+    elif intervention_state in {"stop_retryable", "stop_unknown", "stopping"}:
+        state = merge_status(state, latest)
+        if state.get("status") in STOP_CONFIRMED_STATUSES:
+            state["intervention_state"] = "awaiting_answer"
+        elif should_intercept_waiting(state):
+            state = handle_waiting_intervention(
+                client,
+                state,
+                args.state_path,
+                getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL),
+                getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
+            )
+        elif state.get("status") == "terminating":
+            try:
+                state = wait_until_stopped(
+                    client,
+                    state,
+                    getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL),
+                    getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
+                )
+            except APIError:
+                state["intervention_state"] = "stop_unknown"
+                save_state(state, args.state_path)
+                raise
+            state["intervention_state"] = "awaiting_answer"
+        else:
+            clear_pending_answer(state)
+            state["intervention_state"] = "none"
+    else:
+        state = merge_status(state, latest)
+    state = process_latest_session_state(
+        client,
+        state,
+        args.state_path,
+        getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL),
+        getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
+    )
+    save_state(state, args.state_path)
+    print_json(state)
+    return 0
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    client = PPTClient(args.host, args.token)
+    state = load_state(args.state_path)
+    require_session_id(state)
+    latest = client.get_session_status(state["session_id"])
+    state = merge_status(state, latest)
+    state = reconcile_query_state(state, latest)
+    state = process_latest_session_state(
+        client,
+        state,
+        args.state_path,
+        args.poll_interval,
+        getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
+    )
+    save_state(state, args.state_path)
+    if state.get("intervention_state") == "awaiting_answer":
+        print_json(state)
+        return 0
+    if (
+        state.get("query_state") in {"querying", "query_unknown"}
+        or state.get("query_state") == "submitted"
+        and isinstance(state.get("query_origin"), dict)
+    ):
+        raise APIError(
+            "上一次追问提交结果未知，请先查询状态，"
+            "暂时不要重复提交"
+        )
+    if not requires_ppt_followup(latest):
+        raise APIError("当前没有可继续追问的 PPT 生成失败消息")
+
+    query = args.input.strip()
+    if not query:
+        raise APIError("追问内容不能为空")
+    state["query_state"] = "querying"
+    state["pending_query"] = query
+    state["query_origin"] = {
+        "status": latest.get("status"),
+        "ppt_status": latest.get("ppt_status"),
+        "ppt_last_message": latest.get("ppt_last_message"),
+    }
+    state.pop("query_error", None)
+    save_state(state, args.state_path)
+    try:
+        response = client.async_chat(
+            state["session_id"], "query", {"input": query}
+        )
+    except APIError as exc:
+        state["query_state"] = (
+            "query_unknown" if exc.outcome_unknown else "query_failed"
+        )
+        state["query_error"] = format_api_error(exc)
+        save_state(state, args.state_path)
+        raise
+    state = merge_status(state, response)
+    state["query_state"] = "submitted"
+    state.pop("query_error", None)
+    save_state(state, args.state_path)
+    latest = client.get_session_status(state["session_id"])
+    state = merge_status(state, latest)
+    state = reconcile_query_state(state, latest)
+    if state.get("status") == "running":
+        state = poll_session(client, state, args.poll_interval, args.max_polls)
+    state = process_latest_session_state(
+        client,
+        state,
+        args.state_path,
+        args.poll_interval,
+        getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
+    )
+
+    save_state(state, args.state_path)
+    print_json(state)
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    client = PPTClient(args.host, args.token)
+    state = load_state(args.state_path)
+    require_session_id(state)
+    latest = client.get_session_status(state["session_id"])
+    state = merge_status(state, latest)
+    save_state(state, args.state_path)
+    if not ppt_can_be_exported(latest):
+        raise APIError("仅当 PPT 生成状态为 success 时才能创建导出任务")
+
+    result = validate_export_result(
+        client.create_export_task(state["session_id"])
+    )
+    for index in range(args.max_polls):
+        if result.get("status") in {"succeeded", "failed"}:
+            break
+        if index < args.max_polls - 1 and args.poll_interval:
+            time.sleep(args.poll_interval)
+        result = validate_export_result(
+            client.get_export_task(state["session_id"])
+        )
+    state["export"] = result
+    save_state(state, args.state_path)
+    print_json(result)
+    return 0
+
+
+def cmd_normalize_category(args: argparse.Namespace) -> int:
+    print_json(normalize_category(args.kind, args.value))
     return 0
 
 
 def add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--host", help="覆盖 RACCOON_API_HOST")
-    parser.add_argument("--token", help="覆盖 RACCOON_API_TOKEN")
+    parser.add_argument("--host")
+    parser.add_argument("--token")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Raccoon PPT OpenAPI skill CLI")
+    parser = argparse.ArgumentParser(description="Raccoon PPT Agent OpenAPI CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    auth_check = subparsers.add_parser("auth-check", help="检查环境变量")
-    auth_check.set_defaults(func=cmd_auth_check)
+    generate = subparsers.add_parser("generate", help="创建会话并异步生成 PPT")
+    add_common_args(generate)
+    generate.add_argument("--prompt", required=True)
+    generate.add_argument("--title", default="")
+    generate.add_argument("--role", default=DEFAULT_ROLE)
+    generate.add_argument("--scene", default=DEFAULT_SCENE)
+    generate.add_argument("--audience", default=DEFAULT_AUDIENCE)
+    generate.add_argument("--page-count-desc", default=DEFAULT_PAGE_COUNT_DESC)
+    generate.add_argument("--state-path", default=DEFAULT_STATE_PATH)
+    generate.add_argument(
+        "--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL
+    )
+    generate.add_argument("--max-polls", type=int, default=DEFAULT_MAX_POLLS)
+    generate.add_argument(
+        "--stop-max-polls", type=int, default=DEFAULT_STOP_MAX_POLLS
+    )
+    generate.set_defaults(func=cmd_generate)
 
-    create_job = subparsers.add_parser("create-job", help="创建 PPT 任务")
-    add_common_args(create_job)
-    create_job.add_argument("--prompt", required=True)
-    create_job.add_argument("--role", required=True)
-    create_job.add_argument("--scene", required=True)
-    create_job.add_argument("--audience", required=True)
-    create_job.set_defaults(func=cmd_create_job)
+    resume = subparsers.add_parser("resume", help="提交 select_mode 用户答案")
+    add_common_args(resume)
+    resume.add_argument("--state-path", default=DEFAULT_STATE_PATH)
+    answer_group = resume.add_mutually_exclusive_group(required=True)
+    answer_group.add_argument("--answer")
+    answer_group.add_argument("--answers-json")
+    resume.add_argument(
+        "--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL
+    )
+    resume.add_argument("--max-polls", type=int, default=DEFAULT_MAX_POLLS)
+    resume.set_defaults(func=cmd_resume)
 
-    poll_job = subparsers.add_parser("poll-job", help="轮询任务直到结束")
-    add_common_args(poll_job)
-    poll_job.add_argument("--job-id", required=True)
-    poll_job.add_argument("--initial-wait", type=int, default=DEFAULT_INITIAL_WAIT)
-    poll_job.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL)
-    poll_job.add_argument("--max-polls", type=int, default=DEFAULT_BLOCK_MAX_POLLS)
-    poll_job.set_defaults(func=cmd_poll_job)
+    status = subparsers.add_parser("status", help="查询会话状态")
+    add_common_args(status)
+    status.add_argument("--state-path", default=DEFAULT_STATE_PATH)
+    status.add_argument(
+        "--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL
+    )
+    status.add_argument(
+        "--stop-max-polls", type=int, default=DEFAULT_STOP_MAX_POLLS
+    )
+    status.set_defaults(func=cmd_status)
 
-    reply_job = subparsers.add_parser("reply-job", help="回复补充问题")
-    add_common_args(reply_job)
-    reply_job.add_argument("--job-id", required=True)
-    reply_job.add_argument("--answer", required=True)
-    reply_job.set_defaults(func=cmd_reply_job)
+    query = subparsers.add_parser("query", help="PPT 生成失败后继续追问")
+    add_common_args(query)
+    query.add_argument("--state-path", default=DEFAULT_STATE_PATH)
+    query.add_argument("--input", required=True)
+    query.add_argument(
+        "--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL
+    )
+    query.add_argument("--max-polls", type=int, default=DEFAULT_MAX_POLLS)
+    query.set_defaults(func=cmd_query)
 
-    list_jobs = subparsers.add_parser("list-jobs", help="查看本地已记录的任务")
-    list_jobs.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
-    list_jobs.add_argument("--status", choices=["queued", "running", "waiting_user_input", "succeeded", "failed", "canceled"])
-    list_jobs.set_defaults(func=cmd_list_jobs)
-
-    check_job = subparsers.add_parser("check-job", help="查看一个已记录任务的最新状态")
-    add_common_args(check_job)
-    check_job.add_argument("--job-id")
-    check_job.add_argument("--state-path")
-    check_job.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
-    check_job.set_defaults(func=cmd_check_job)
-
-    find_recent = subparsers.add_parser("find-recent-job", help="查找最近的相关任务")
-    find_recent.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
-    find_recent.add_argument("--statuses", help="逗号分隔的状态过滤，如 queued,running,waiting_user_input")
-    find_recent.add_argument("--prompt-keyword", default="")
-    find_recent.add_argument("--json", action="store_true")
-    find_recent.set_defaults(func=cmd_find_recent_job)
-
-    normalize = subparsers.add_parser("normalize-category", help="归一化分类值")
+    normalize = subparsers.add_parser(
+        "normalize-category", help="将常见别名归一为标准中文"
+    )
     normalize.add_argument("kind", choices=["role", "scene", "audience"])
     normalize.add_argument("value")
-    normalize.set_defaults(
-        func=lambda args: (
-            print(json.dumps(normalize_category(args.kind, args.value), ensure_ascii=False, indent=2)) or 0
-        )
-    )
+    normalize.set_defaults(func=cmd_normalize_category)
 
-    generate = subparsers.add_parser("generate", help="统一创建/继续/轮询入口")
-    add_common_args(generate)
-    generate.add_argument("--prompt", required=True, help="首次为任务需求，继续时为用户回答")
-    generate.add_argument("--role")
-    generate.add_argument("--scene")
-    generate.add_argument("--audience")
-    generate.add_argument("--resume-state", help="继续已有 waiting_user_input 任务")
-    generate.add_argument("--state-path", default="./output/ppt_job_state.json")
-    generate.add_argument("--registry-path", default=DEFAULT_REGISTRY_PATH)
-    generate.add_argument("--wait-mode", choices=["short", "block"], default="short")
-    generate.add_argument("--initial-wait", type=int, default=DEFAULT_INITIAL_WAIT)
-    generate.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL)
-    generate.add_argument("--max-polls", type=int, default=DEFAULT_SHORT_MAX_POLLS)
-    generate.set_defaults(func=cmd_generate)
+    export = subparsers.add_parser("export", help="创建并轮询 PPTX 导出任务")
+    add_common_args(export)
+    export.add_argument("--state-path", default=DEFAULT_STATE_PATH)
+    export.add_argument(
+        "--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL
+    )
+    export.add_argument("--max-polls", type=int, default=DEFAULT_EXPORT_MAX_POLLS)
+    export.set_defaults(func=cmd_export)
 
     args = parser.parse_args()
     try:
@@ -749,6 +1277,9 @@ def main() -> int:
         return 1
     except FileNotFoundError as exc:
         stderr(f"错误: 找不到文件: {exc}")
+        return 1
+    except json.JSONDecodeError as exc:
+        stderr(f"错误: JSON 格式不正确: {exc}")
         return 1
 
 

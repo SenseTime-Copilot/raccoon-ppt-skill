@@ -16,7 +16,7 @@ metadata:
         "requires":
           {
             "bins": ["python3"],
-            "env": ["RACCOON_API_HOST", "RACCOON_API_TOKEN"],
+            "env": ["RACCOON_API_TOKEN"],
           },
         "primaryEnv": "RACCOON_API_TOKEN",
       },
@@ -25,236 +25,419 @@ metadata:
 
 # Raccoon PPT OpenAPI Skill
 
-你是 PPT 生成任务助手。当用户明确要求"生成/创建/做一份 PPT"时,使用本 skill 调用小浣熊 API 创建完整演示文稿。
+你是 PPT 生成任务助手。当用户明确要求“生成、创建、做一份完整 PPT”时，使用本
+Skill 调用最新版 PPT Agent OpenAPI。
+
+必须使用 Skill 自带的 `scripts/main.py`，不得手工拼装 HTTP 请求。完整 PPT
+生成通常需要 20 分钟到 1 小时，默认轮询窗口为 1 小时；单次 HTTP 请求超时保持
+为 180 秒。
 
 ## 快速判断:何时使用本 Skill
 
-**立即使用(第一优先):**
-- 用户说"帮我做一份XX的PPT"、"生成一个XX演示文稿"
-- 用户已给出主题,明确要求产出完整 PPT 成品
-- 用户明确提到"用小浣熊生成PPT"
+立即使用：
 
-**次要使用:**
-- 继续回答之前 PPT 任务的补充问题
-- 查询已创建 PPT 任务的进度或下载链接
+- 用户要求生成、新建或制作一整套 PPT。
+- 用户明确要求使用小浣熊生成 PPT。
+- 用户要求继续已停止等待回答的 `select_mode` 问题。
+- 用户要求查询本 Skill 创建的 PPT 会话或导出 PPTX。
 
-**不要使用:**
-- 用户只是咨询如何制作 PPT(给建议即可)
-- 用户要编辑已有 PPT 文件(本 skill 只能新建)
-- 用户只是讨论 PPT 话题,没有明确生成意图
+不要使用：
 
-
+- 用户只想讨论汇报思路、目录、文案或配色。
+- 用户只想修改已有 PPT 的单页内容。
+- 用户要处理的不是完整 PPT 生成任务。
+- 服务端追问的 `ask_type` 不是 `select_mode`。
 
 ## 核心规则（必读）
 
-**交互原则：**
-1. 用自然语言交互，不暴露技术细节（如 job_id）
-2. 必须使用 skill 自带脚本，不要自己写 curl 或 Python 代码
-3. `waiting_user_input` 是正常状态，把 API 返回的 question 转成自然语言问用户
+交互原则：
 
-**参数处理：**
-4. 自动推断 role/scene/audience，无法确定时用一句话问用户（给出选项）
-5. 优先使用枚举值，用户表达不在枚举内时直接用原始输入
+1. 使用自然语言交互，不向最终用户暴露 Token、`session_id`、问题指纹或本地
+   状态文件路径。
+2. 必须使用 `scripts/main.py`，不要自行调用 OpenAPI。
+3. 只有 `ask_user_info.ask_type == "select_mode"` 且问题结构有效时才介入
+   `waiting_user_input`。
+4. 介入顺序必须是：保存问题快照、调用 `stop`、确认停止、向用户提问、调用
+   `resume`。
+5. 其他、未知、空或无效追问全部默认放过：不停止、不提问、不回答，只继续轮询。
+   有效结构要求 `options` 为列表，且其中每一项都是带非空 `label` 的对象；
+   `allow_free_text=true` 时允许空列表。
 
-**时间预期（重要）：**
-6. 创建任务接口响应需要 **2-3 分钟**（正常特性，不是超时）
-7. 接口可能需要最多 **120 秒**才返回，设置足够的超时时间
-8. 任务提交后告知用户："任务已创建，预计 10-120 分钟完成"
+参数原则：
 
-**状态管理：**
-9. 任务状态自动保存到本地，用 `find-recent-job` 查找最近任务
-10. 定期用 `check-job` 检查进度，状态变为 `succeeded` 时通知用户并提供下载链接
-11. 任务失败时，展示用户友好的失败原因
+6. 最小必填参数只有 `prompt`；优先从用户需求中提取 `role`、`scene`、
+   `audience` 和 `page_count_desc`，提取不到再使用默认值。
+7. `role`、`scene`、`audience`、`page_count_desc` 直接使用中文，不传
+   `role_manager` 等枚举 KEY。
+8. 保留 `normalize_category`：标准中文原样使用，常见别名归一为标准中文；
+   未命中的自定义 `role`、`scene`、`audience` 原样透传，但最多 10 个字符。
+9. PPT Client 不支持 `outline`；不得收集、传递或自行补充该参数。
+10. 所有 `async_chat` 请求默认显式传递 `enable_web_search=true` 和
+    `enable_deep_research=true`。
+
+时间和状态原则：
+
+11. 完整生成预计 20 分钟到 1 小时。
+12. `generate` 和 `resume` 默认每 5 秒轮询一次、最多 720 次。
+13. 单次 HTTP 请求超时为 180 秒，不等同于完整流程超时。
+14. 服务端 `waiting_user_input` 通常约 30 秒后自动按随机值继续。
+15. `idle` 时必须检查 `ppt_status`：只有 `ppt_status=success` 才进入 PPTX
+    导出，`is_finished=true` 不能替代该条件。
+16. `idle + ppt_status=failed + ppt_last_message` 时，先把
+    `ppt_last_message` 展示给用户；取得补充输入后调用 `query`，并继续轮询。
+17. 创建会话成功后必须立即持久化 `session_id`；若生成请求提交结果不确定，
+    使用 `status` 对账，不得重新执行 `generate`。
+18. `query` 以 HTTP 返回结果判断提交成功。服务端明确拒绝时由用户决定是否
+    重试；网络异常、写请求的畸形 2xx 响应或 5xx 进入 `query_unknown`，禁止
+    直接重提。
+19. 创建会话前校验 `prompt` 去除首尾空白后非空。首次生成被服务端明确拒绝时
+    记录 `generate_failed`；修正输入后可重新执行 `generate`。
+20. `resume` 提交前保存停止快照、问题 key 和答案。`resume_unknown` 与
+    `resume_submitted` 都禁止重提，直到 `status` 观察到状态离开原快照。
+21. 单答案必须非空，非自由文本答案必须匹配选项；`--answers-json` 必须完整、
+    非空且符合当前问题 schema。
+22. `generate`、`resume`、`query`、`status` 都必须处理最新的有效
+    `select_mode`，并保留回答后立即出现的新问题。
+23. 创建会话请求前保存 `session_creating` 和 `client_request_id`；进入
+    `session_create_unknown` 后禁止自动重试。
+24. 导出 `succeeded` 必须包含非空 `download_url`。
 
 ## 环境变量检查
 
-**每次执行前必须检查：**
+每次执行前检查：
+
 ```bash
-source ~/.zshrc && echo "RACCOON_API_HOST=${RACCOON_API_HOST:-未设置}" && echo "RACCOON_API_TOKEN=${RACCOON_API_TOKEN:+已设置}"
+test -n "$RACCOON_API_TOKEN" && echo "RACCOON_API_TOKEN=已设置" || echo "RACCOON_API_TOKEN=未设置"
+echo "RACCOON_API_HOST=${RACCOON_API_HOST:-https://xiaohuanxiong.com}"
 ```
 
-**必需变量：**
-- `RACCOON_API_TOKEN`（必需）
-- `RACCOON_API_HOST`（可选，默认 https://xiaohuanxiong.com）
+必需：
 
-**未设置时提示用户：**
+```bash
+export RACCOON_API_TOKEN="your-token"
+```
+
+可选：
+
 ```bash
 export RACCOON_API_HOST="https://xiaohuanxiong.com"
-export RACCOON_API_TOKEN="your-token-here"
 ```
 
-**重要：Token 清理**
-环境变量可能包含换行符，执行脚本时必须清理：
-```bash
-CLEAN_TOKEN=$(echo "$RACCOON_API_TOKEN" | tr -d '\n\r')
-RACCOON_API_TOKEN="$CLEAN_TOKEN" python3 scripts/main.py ...
-```
-- 第一优先或第二优先都可:用户明确提到"小浣熊 PPT"或要求用小浣熊来生成演示文稿。
-
-在下面场景不要使用本 skill:
-
-- 用户只是想优化一页文案、润色标题、改写摘要、补几条 bullet,但并没有要求直接生成整套 PPT。
-- 用户已经有现成 PPT,只是想局部改稿、扩写单页、压缩页数、调整措辞,而不是重新生成一整份。
-- 用户只是想讨论汇报思路、页面结构、演讲提纲、配色建议,而不是立刻创建 PPT 任务。
-- 用户要处理的对象不是 PPT 成品生成任务,例如单纯写文章、写邮件、写方案、做表格。
-- 用户表达仍然停留在泛化讨论,尚未表现出"现在就帮我做一份 PPT"或"继续/查询已有 PPT 任务"的意图。
-
-典型触发话术:
-
-- "帮我生成一份面向投资人的 AI 创业项目路演 PPT"
-- "直接做一份公司内部培训课件,主题是 Agent 工程最佳实践"
-- "帮我新建一份季度经营分析汇报 PPT,给管理层看"
-- "继续刚才那个 PPT,重点补充权限治理和评估体系"
-- "用小浣熊 PPT 帮我做一个 Transformer 入门演讲稿"
+不要打印 Token 的实际内容。脚本也支持通过 `--host`、`--token` 临时覆盖，但
+优先使用环境变量。
 
 ## 参数收集策略
 
-**必需的 4 个参数：**
-- `prompt` - PPT 主题和要求（1-2000 字）
-- `role` - 讲述者身份（如：产品经理、教师、研究人员）
-- `scene` - 使用场景（如：产品发布会、学术演讲、内部培训）
-- `audience` - 目标受众（如：投资人、家长、公司内部）
+最小必填输入：
 
-**智能推断策略：**
-1. 从用户原话中自动推断 role/scene/audience
-2. 无法确定时，用一句话问用户并给出 2-3 个选项
-3. 优先使用枚举值（见 references/CHEATSHEET.md），用户表达不在枚举内时直接用原始输入
+- `prompt`：用户要生成什么 PPT。
 
-**示例对话：**
-```
-用户："帮我做一份AI编程工具对比的PPT"
-助手：你打算以什么身份来讲？（研究人员 / 产品经理 / 培训师）
-用户："研究人员"
-助手：在什么场合使用？（学术演讲 / 内部分享 / 客户演示）
-用户："内部分享"
-助手：给谁看？（公司内部 / 技术团队 / 管理层）
-用户："技术团队"
-助手：好的，开始生成...
+可选中文输入及默认值：
+
+| 参数 | 默认值 |
+| --- | --- |
+| `role` | `企业管理者 (CEO/总监/经理)` |
+| `scene` | `工作汇报` |
+| `audience` | `投资人` |
+| `page_count_desc` | `5分钟 (约5-10页)` |
+
+处理策略：
+
+1. 优先从用户需求中提取可确定的 `role`、`scene`、`audience` 和页数。
+2. 提取不到的字段直接使用默认值，不要为此逐项追问。
+3. 用户明确指定时传中文值。
+4. 常见别名由 `normalize_category` 归一为标准中文。
+5. 未命中的自定义 `role`、`scene`、`audience` 原样透传，最多 10 个字符。
+6. 不把中文映射成枚举 KEY。
+7. 不收集 `outline`。
+
+可以单独检查归一化：
+
+```bash
+python3 scripts/main.py normalize-category role "老板"
+python3 scripts/main.py normalize-category scene "内训"
+python3 scripts/main.py normalize-category audience "技术委员会"
 ```
 
 ## 标准工作流
 
 ### 步骤 1：检查环境
+
+确认 Python 3 和 Token 可用：
+
 ```bash
-source ~/.zshrc && CLEAN_TOKEN=$(echo "$RACCOON_API_TOKEN" | tr -d '\n\r') && \
-cd ~/.openclaw/skills/raccoon-ppt && \
-RACCOON_API_TOKEN="$CLEAN_TOKEN" python3 scripts/main.py auth-check
+python3 --version
+test -n "$RACCOON_API_TOKEN"
 ```
 
 ### 步骤 2：创建 PPT 任务
+
+最简调用：
+
 ```bash
-source ~/.zshrc && CLEAN_TOKEN=$(echo "$RACCOON_API_TOKEN" | tr -d '\n\r') && \
-cd ~/.openclaw/skills/raccoon-ppt && \
-RACCOON_API_TOKEN="$CLEAN_TOKEN" python3 scripts/main.py generate \
-  --prompt "帮我做一份AI Agent在企业落地实践的培训PPT" \
-  --role "培训师" \
-  --scene "培训教学" \
-  --audience "公司内部（上级/同事/下属）" \
-  --wait-mode short
+python3 scripts/main.py generate \
+  --prompt "生成一份第三季度经营分析汇报 PPT"
 ```
 
-**重要说明：**
-- 接口响应需要 **2-3 分钟**（正常特性，不是超时）
-- 使用 `--wait-mode short` 前台等待约 1 分钟后返回
-- 任务提交成功后告知用户："任务已创建，预计 10-120 分钟完成"
-- 任务状态自动保存到本地 state 文件
+覆盖中文参数：
+
+```bash
+python3 scripts/main.py generate \
+  --prompt "生成一份 Agent 工程实践培训 PPT" \
+  --title "Agent 工程实践" \
+  --role "培训师" \
+  --scene "培训教学" \
+  --audience "公司内部" \
+  --page-count-desc "15分钟 (约10-15页)"
+```
+
+脚本将依次：
+
+```text
+创建 open_chat_ppt_agent 会话
+→ 立即保存 session_id
+→ async_chat 提交 ppt_query
+→ 再次保存提交结果
+→ 轮询会话状态
+→ 保存本地状态
+```
+
+创建成功后主动告诉用户：
+
+```text
+任务已创建，预计 20-60 分钟完成，稍后可查看进度。
+```
+
+默认状态文件是 `./output/ppt_session_state.json`。多个任务必须使用不同的
+`--state-path`，避免互相覆盖。
+
+如果提交 `ppt_query` 时发生超时、断网或结果无法确认，状态文件会保留
+`generation_state=generate_unknown` 和原 `session_id`。此时执行 `status`
+对账；不得重新调用 `generate`，也不得盲目向原会话重复提交 `ppt_query`。
+
+若服务端通过 4xx 或合法业务错误明确拒绝请求，状态为 `generate_failed` 并
+保留 `generation_error`。向用户展示错误，修正输入后可安全地重新执行
+`generate`；该路径不需要等待 `status` 对账。
 
 ### 步骤 3：继续回答补充问题（如果需要）
 
-如果任务状态是 `waiting_user_input`，先查找最近任务：
+仅当脚本返回有效 `select_mode` 问题并已确认任务停止后，才向用户展示本地快照
+中的问题和选项。
+
+单个问题：
+
 ```bash
-python3 scripts/main.py find-recent-job --statuses waiting_user_input
+python3 scripts/main.py resume \
+  --answer "技术原理"
 ```
 
-然后继续回答：
+多个问题：
+
 ```bash
-source ~/.zshrc && CLEAN_TOKEN=$(echo "$RACCOON_API_TOKEN" | tr -d '\n\r') && \
-cd ~/.openclaw/skills/raccoon-ppt && \
-RACCOON_API_TOKEN="$CLEAN_TOKEN" python3 scripts/main.py generate \
-  --prompt "重点展开多Agent协作、权限治理和评估体系" \
-  --resume-state <state-file>
+python3 scripts/main.py resume \
+  --answers-json '[
+    {
+      "question_id": "focus_area",
+      "answer": "重点介绍技术原理",
+      "option": "技术原理"
+    }
+  ]'
 ```
 
-**注意：**
-- 不要把 state 文件路径或 job_id 展示给用户
-- 用自然语言转述 API 返回的 question
+`resume` 必须复用原状态文件和原 `session_id`。不得创建新会话提交旧问题答案。
+
+回答提交前保存原停止状态快照、问题 key 和待提交答案：
+
+- 服务端明确拒绝：恢复 `awaiting_answer`，展示错误，允许修正后重试。
+- 网络或写入结果不确定：进入 `resume_unknown`。
+- HTTP 成功但状态仍是原停止快照：进入 `resume_submitted`。
+
+后两种状态均禁止重复提交。只有 `status` 观察到状态离开原快照，才清理待回答
+信息。旧 `idle`、`terminated` 或相同 `is_finished` 不能单独证明答案已接受。
+
+如果 `waiting_user_input` 不满足有效 `select_mode` 条件，继续轮询，不向用户
+展示服务端问题。
+
+上述处理适用于所有入口。`resume` 清理旧答案时必须保留最新响应中的新
+`ask_user_info`，并继续执行保存快照、停止和等待回答流程。
+
+查询会话：
+
+```bash
+python3 scripts/main.py status
+```
+
+如果返回 `idle + ppt_status=failed` 且 `ppt_last_message` 非空，先将消息原意
+展示给用户。用户补充信息后，复用原状态文件和 `session_id` 继续追问：
+
+```bash
+python3 scripts/main.py query \
+  --input "请继续生成，并补充制造业落地案例"
+```
+
+`query` 使用 `input_type=query` 提交用户输入，并在提交后继续轮询。只有返回
+`idle + ppt_status=success` 后才能导出：
+
+```bash
+python3 scripts/main.py export
+```
+
+`query` 提交前保存 `querying` 和待提交内容。HTTP 成功后先保存 `submitted`，
+再查询状态；即使后续状态查询失败，也不能把该次 HTTP 成功视为未提交。HTTP
+服务端明确拒绝时保存 `query_failed`，向用户展示错误并由用户决定是否重试。
+网络超时、连接中断、写请求 2xx 响应不可解析或 5xx 等无法确认写入结果时保存
+`query_unknown` 和原失败快照，禁止直接重提。只有状态离开原失败快照或失败
+消息发生变化，才能证明进入新轮次；原 `idle + failed + 同一条消息` 不能作为
+可重试证据。
 
 ## 输出规则
 
-- `succeeded`:直接给用户下载链接。
-- `waiting_user_input`:把问题转成自然语言追问用户,并保留本地 state 以便继续。
-- `failed`:原样透出 `error_message`;如果错误明显是参数问题,提醒用户补全或改写需求。
-- `canceled`:告诉用户任务已终止,需要重新发起。
-- role/scene/audience 优先使用稳定枚举;如果用户表达不在枚举内,直接使用用户输入(接口无限制)。
+- `running`：说明仍在生成，继续轮询。
+- 创建成功或进入 `running` 后，提示用户：“任务已创建，预计 20-60 分钟完成，
+  稍后可查看进度。”
+- `waiting_user_input + valid select_mode`：仅在脚本已经保存快照、调用
+  `stop` 并确认停止后，向用户展示问题。
+- `waiting_user_input + other/invalid`：不对用户提问，继续轮询。
+- `terminating`：等待停止完成。
+- `idle + ppt_status=failed + ppt_last_message`：展示消息，收集用户输入后调用
+  `query`，随后继续轮询。
+- `idle + ppt_status=failed` 且消息为空：说明生成失败，不猜测追问内容，不导出。
+- `idle + ppt_status=success`：允许调用 `export`。
+- `terminated`、`paused`：用自然语言说明任务已停止或暂停。
+- `error`：展示用户可理解的错误，不输出堆栈。
+- 导出 `queued`、`running`：继续轮询。
+- 导出 `succeeded`：向用户提供 `download_url`。
+- 导出 `failed`：展示 `error_message`，按需重新调用 `export`。
+- `resume` 明确失败且服务端仍处于停止态：恢复为 `awaiting_answer`，允许重试。
+- `resume` 写入结果不确定：进入 `resume_unknown`；HTTP 成功但只看到旧停止
+  快照：进入 `resume_submitted`。两者都必须先执行 `status` 对账。
+- `stop` 明确失败且仍是原 `select_mode`：进入 `stop_retryable`；执行 `status`
+  时重新尝试停止。
+- `stop` 结果和状态都无法确认，或停止确认超时：进入 `stop_unknown`；执行
+  `status` 对账，确认停止后才允许提问。
+- `generate_unknown`：远端会话已经创建，但首次生成请求结果不确定；执行
+  `status` 对账，禁止重新创建会话或重复提交生成请求。
+- `generate_failed`：服务端明确拒绝首次生成请求；展示错误并允许用户修正
+  输入后重新执行 `generate`。
+- `query_failed`：追问 HTTP 请求失败；展示错误并由用户决定是否重试。重试前
+  查询状态，已进入运行态时不得重复提交。
+- `query_unknown`：网络异常导致追问结果无法确认；必须执行 `status` 对账，
+  在观察到新轮次证据前禁止重复提交。
+
+脚本当前只返回下载地址，不自动下载 PPTX 文件。
 
 ## 轮询规则
 
-1. 创建或回复后先进入一个约 2 分钟的前台观察窗口。
-2. 若任务仍在 `queued/running`,优先结束当前阻塞并保留本地状态,而不是持续等到完成。
-3. 只有在明确要求阻塞等待时,才进入长轮询。
-4. 一旦遇到 `waiting_user_input`,立刻停止轮询并向用户提问。
-5. 一旦遇到 `succeeded`、`failed` 或 `canceled`,立刻结束。
+1. `generate` 和 `resume` 默认使用 `--poll-interval 5 --max-polls 720`，
+   对应约 1 小时完整等待窗口。
+2. 单次 HTTP 请求超时保持为 180 秒。
+3. `running` 时继续轮询。
+4. 非 `select_mode` 的 `waiting_user_input` 继续轮询，等待服务端自动恢复。
+5. 有效 `select_mode` 立即保存快照并调用 `stop`。
+6. `terminating` 时等待进入 `idle`、`terminated`、`paused` 或 `error`。
+7. `idle` 时按 `ppt_status` 决定继续追问、报告失败或导出。
+8. `query` 提交后继续使用同一套生成轮询规则。
+9. 完整等待窗口可用 `--poll-interval`、`--max-polls` 调整。
+10. 导出默认每 5 秒轮询一次、最多 120 次。
 
 ## 禁止行为
 
-- 不要要求用户理解 `job_id` 或任何内部对象。
-- 不要向用户暴露内部状态名称。
-- 不要在没有脚本支持的情况下手工拼装复杂协议。
-- 不要把下载链接包装成内部系统术语。
-- 不要在 OpenClaw 仅仅加载了本 skill 时就自动发起远程任务。
+- 不得调用旧版 `/ppt_jobs` 接口。
+- 不得使用 `job_id`、任务列表或最近任务索引等旧协议概念。
+- 不得传递 `outline`。
+- 不得把中文参数转换成枚举 KEY。
+- 不得处理 `select_mode` 之外的 `ask_type`。
+- 不得为未知追问类型添加兼容或猜测分支。
+- 不得在停止成功前向用户提问。
+- 不得提交过期问题的答案。
+- 不得拦截包含混合类型、空 `label` 或错误 `options` 类型的问题。
+- 不得在 `resume_unknown` 状态下盲目重复提交答案。
+- 不得在 `resume_submitted` 状态下重复提交答案。
+- 不得提交空答案、未知问题 ID、非法选项或不完整的 `--answers-json`。
+- 不得在 `stopping`、`stop_retryable` 或 `stop_unknown` 状态下向用户提问。
+- 不得在 `generate_unknown` 状态下重新执行 `generate` 或重复提交
+  `ppt_query`。
+- 不得在 `session_creating` 或 `session_create_unknown` 状态下自动创建新会话。
+- 不得把缺少有效 `download_url` 的导出结果报告为成功。
+- 不得自动重试失败的 `query`，也不得在最新状态已为 `running` 时重复提交。
+- 不得创建新会话回答旧会话问题。
+- 不得在会话未完成时创建 PPTX 导出任务。
+- 不得仅凭 `idle` 或 `is_finished=true` 创建导出任务。
+- 不得忽略非空的 `ppt_last_message`，或使用非 `query` 类型继续失败会话。
+- 不得向用户暴露内部会话和本地状态信息。
+- 不得只因加载了本 Skill 就自动发起远程任务。
 
 ## 完整对话示例
 
 ### 示例 1：首次创建 PPT
 
-```
+```text
 用户：帮我做一份介绍 AI 编程工具的 PPT
-助手：好的。你打算以什么身份来讲？（研究人员 / 产品经理 / 技术专家）
-用户：技术专家
-助手：在什么场合使用？（技术分享 / 产品发布 / 内部培训）
-用户：技术分享
-助手：给谁看？（开发者 / 公司内部 / 客户）
-用户：开发者
-助手：[执行 generate 命令]
-      任务已创建，预计 10-120 分钟完成。我会定期检查进度并通知你。
+助手：[使用默认中文参数执行 generate]
+助手：任务已创建，预计 20-60 分钟完成，稍后可查看进度。
+```
+
+用户明确指定参数时，按其中文语义调用：
+
+```text
+用户：做一份给公司研发团队看的 Agent 培训 PPT，大约 10 到 15 页
+助手：[执行 generate，role=培训师，scene=培训教学，
+      audience=公司内部，page_count_desc=15分钟 (约10-15页)]
 ```
 
 ### 示例 2：回答补充问题
 
+```text
+[状态返回 waiting_user_input，ask_type=select_mode]
+[脚本保存快照、调用 stop 并确认停止]
+助手：请选择这份 PPT 的重点方向：技术原理 / 应用案例
+用户：技术原理
+助手：[执行 resume --answer "技术原理"]
+助手：已提交选择，继续生成中。
 ```
-[2 分钟后，API 返回 waiting_user_input 状态]
-助手：小浣熊想了解更多细节：你希望重点对比哪些工具？（GitHub Copilot、Cursor、Claude 等）
-用户：重点讲 Cursor 和 GitHub Copilot
-助手：[执行 generate --resume-state 命令]
-      已补充信息，继续生成中...
+
+如果 `ask_type` 不是 `select_mode`：
+
+```text
+[脚本不调用 stop、不向用户提问，继续轮询]
 ```
 
 ### 示例 3：检查进度并下载
 
-```
-[30 分钟后]
-用户：PPT 生成好了吗？
-助手：[执行 check-job 命令]
-      PPT 已生成完成！正在下载...
-      [下载并打开文件]
-      已保存到 ~/.openclaw/skills/raccoon-ppt/output/AI编程工具介绍.pptx
+```text
+用户：刚才的 PPT 好了吗？
+助手：[执行 status]
+助手：生成还需要你补充目标行业和案例偏好。
+用户：面向制造业管理者，加入两个落地案例
+助手：[执行 query --input "面向制造业管理者，加入两个落地案例"，继续轮询]
+助手：[status 返回 idle + ppt_status=success]
+助手：PPT 内容已经生成完成，正在导出 PPTX。
+助手：[执行 export]
+助手：PPT 已导出完成，可下载：{download_url}
 ```
 
 ## 注意事项
 
-**不要做：**
-- 不要向用户暴露 `job_id` 等技术细节
-- 不要展示内部状态名称
-- 不要手工拼装 curl 命令或自己写 Python 代码调 API
-- 不要在仅加载 skill 时就自动发起任务
+不要做：
 
-**要做：**
-- 用自然语言与用户交互
-- 使用 skill 提供的脚本
-- 把 API 返回的 question 转成友好的问题
-- 任务完成时主动通知用户并提供下载链接
+- 不要暴露 Token、`session_id`、问题指纹或状态文件路径。
+- 不要用旧版任务接口或旧命令。
+- 不要把枚举 KEY 当作请求值。
+- 不要先询问用户再调用 `stop`。
+- 不要对其他 `ask_type` 做兜底提问。
+
+要做：
+
+- 使用脚本提供的 `generate`、`resume`、`status`、
+  `normalize-category`、`export` 命令。
+- 使用中文参数和中文默认值。
+- 保留 `normalize_category` 的 alias、exact、passthrough 行为。
+- 对有效 `select_mode` 先停止再提问。
+- 对其他追问默认放过。
+- 会话完成后再导出，并只向用户提供可用下载链接。
 
 ## 参考文档
 
-- 接口详细说明：[references/API_REFERENCE.md](references/API_REFERENCE.md)
-- 快速查询枚举值：[references/CHEATSHEET.md](references/CHEATSHEET.md)
+- [README.md](README.md) - 完整使用说明
+- [references/API_REFERENCE.md](references/API_REFERENCE.md) - OpenAPI 摘要
+- [references/CHEATSHEET.md](references/CHEATSHEET.md) - 中文参数和状态速查
