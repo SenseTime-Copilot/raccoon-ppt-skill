@@ -206,6 +206,66 @@ class WaitingUserInputTests(unittest.TestCase):
         result = client.get_export_task("s1")
         self.assertEqual("导出任务失败", result["error_message"])
 
+    def test_download_export_uses_safe_local_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = str(pathlib.Path(directory) / "state.json")
+            response = io.BytesIO(b"pptx-content")
+            with mock.patch.object(
+                main.request, "urlopen", return_value=response
+            ):
+                downloaded = main.download_export(
+                    {
+                        "status": "succeeded",
+                        "download_url": "https://example.com/result",
+                        "file_name": "../../evil",
+                    },
+                    "s1",
+                    state_path,
+                )
+
+            expected = pathlib.Path(directory, "evil.pptx").resolve()
+            self.assertEqual(str(expected), downloaded["local_path"])
+            self.assertEqual(12, downloaded["file_size"])
+            self.assertEqual(b"pptx-content", expected.read_bytes())
+
+    def test_download_export_rejects_empty_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = str(pathlib.Path(directory) / "state.json")
+            response = io.BytesIO(b"")
+            with mock.patch.object(
+                main.request, "urlopen", return_value=response
+            ):
+                with self.assertRaisesRegex(main.APIError, "空文件"):
+                    main.download_export(
+                        {
+                            "status": "succeeded",
+                            "download_url": "https://example.com/result",
+                            "file_name": "",
+                        },
+                        "s1",
+                        state_path,
+                    )
+
+            self.assertFalse(pathlib.Path(directory, "s1.pptx").exists())
+            self.assertEqual([], list(pathlib.Path(directory).glob("*.tmp")))
+
+    def test_download_export_rejects_non_http_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = str(pathlib.Path(directory) / "state.json")
+            with mock.patch.object(main.request, "urlopen") as urlopen:
+                with self.assertRaisesRegex(main.APIError, "下载地址"):
+                    main.download_export(
+                        {
+                            "status": "succeeded",
+                            "download_url": "file:///etc/passwd",
+                            "file_name": "result.pptx",
+                        },
+                        "s1",
+                        state_path,
+                    )
+
+            urlopen.assert_not_called()
+
     def test_status_rejects_state_without_valid_session_id(self):
         invalid_states = [{}, {"session_id": ""}, {"session_id": 123}]
         for state in invalid_states:
@@ -264,9 +324,51 @@ class WaitingUserInputTests(unittest.TestCase):
     def test_http_request_timeout_remains_three_minutes(self):
         self.assertEqual(180, main.PPTClient.REQUEST_TIMEOUT)
 
-    def test_default_generation_poll_window_is_one_hour(self):
-        self.assertEqual(5, main.DEFAULT_POLL_INTERVAL)
-        self.assertEqual(60 * 60 // 5, main.DEFAULT_MAX_POLLS)
+    def test_default_generation_uses_three_ten_second_checks(self):
+        self.assertEqual(10, main.DEFAULT_POLL_INTERVAL)
+        self.assertEqual(3, main.DEFAULT_MAX_POLLS)
+
+        class Client:
+            def __init__(self):
+                self.calls = 0
+
+            def get_session_status(self, _session_id):
+                self.calls += 1
+                return {"status": "running", "is_finished": False}
+
+        client = Client()
+        with mock.patch.object(main.time, "sleep") as sleep:
+            state = main.poll_session(
+                client,
+                {"session_id": "s1"},
+                main.DEFAULT_POLL_INTERVAL,
+                main.DEFAULT_MAX_POLLS,
+            )
+
+        self.assertEqual(3, client.calls)
+        self.assertEqual(
+            [mock.call(10), mock.call(10), mock.call(10)],
+            sleep.call_args_list,
+        )
+        self.assertEqual("running", state["status"])
+
+    def test_unfinished_session_gets_long_running_notice(self):
+        state = main.add_long_running_notice(
+            {"session_id": "s1", "status": "running"}
+        )
+        self.assertEqual(
+            "PPT 为长程任务，任务 ID：s1。请稍后主动查询进度。",
+            state["notice"],
+        )
+
+        finished = main.add_long_running_notice(
+            {
+                "session_id": "s1",
+                "status": "idle",
+                "ppt_status": "success",
+            }
+        )
+        self.assertNotIn("notice", finished)
 
     def test_ppt_query_payload_does_not_contain_outline(self):
         payload = main.build_ppt_query_payload(
@@ -879,21 +981,29 @@ class WaitingUserInputTests(unittest.TestCase):
 
     def test_resume_http_success_with_old_stop_state_stays_submitted(self):
         class Client:
+            def __init__(self):
+                self.status_calls = 0
+
             def async_chat(self, _session_id, _input_type, _payload):
                 return {"message_id": "answer-message"}
 
             def get_session_status(self, _session_id):
+                self.status_calls += 1
                 return {"status": "terminated", "is_finished": False}
 
         state = awaiting_answer_state()
         state["status"] = "terminated"
         state["is_finished"] = False
         with temporary_state(state) as state_path:
-            with mock.patch.object(main, "PPTClient", return_value=Client()):
+            client = Client()
+            with mock.patch.object(main, "PPTClient", return_value=client):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(0, main.cmd_resume(resume_args(state_path)))
+                    args = resume_args(state_path)
+                    args.max_polls = 3
+                    self.assertEqual(0, main.cmd_resume(args))
 
             saved = main.load_state(state_path)
+            self.assertEqual(3, client.status_calls)
             self.assertEqual("resume_submitted", saved["intervention_state"])
             self.assertIn("pending_ask_user_info", saved)
 
@@ -984,6 +1094,28 @@ class WaitingUserInputTests(unittest.TestCase):
                     self.assertEqual("idle", saved["status"])
                     self.assertEqual("none", saved["intervention_state"])
                     self.assertNotIn("pending_ask_user_info", saved)
+
+    def test_resume_success_uses_only_configured_three_checks(self):
+        class Client:
+            def __init__(self):
+                self.status_calls = 0
+
+            def async_chat(self, _session_id, _input_type, _payload):
+                return {"message_id": "answer-message"}
+
+            def get_session_status(self, _session_id):
+                self.status_calls += 1
+                return {"status": "running", "is_finished": False}
+
+        with temporary_state(awaiting_answer_state()) as state_path:
+            args = resume_args(state_path)
+            args.max_polls = 3
+            client = Client()
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(0, main.cmd_resume(args))
+
+            self.assertEqual(3, client.status_calls)
 
     def test_resume_unknown_result_requires_status_reconciliation(self):
         class UnknownClient:
@@ -1291,12 +1423,42 @@ class WaitingUserInputTests(unittest.TestCase):
             self.assertEqual("query-message", saved["message_id"])
             self.assertIn("pending_query", saved)
 
+    def test_query_success_uses_only_configured_three_post_checks(self):
+        class Client:
+            def __init__(self):
+                self.status_calls = 0
+
+            def get_session_status(self, _session_id):
+                self.status_calls += 1
+                if self.status_calls == 1:
+                    return {
+                        "status": "idle",
+                        "ppt_status": "failed",
+                        "ppt_last_message": "请补充目标行业",
+                    }
+                return {"status": "running", "is_finished": False}
+
+            def async_chat(self, _session_id, _input_type, _payload):
+                return {"message_id": "query-message"}
+
+        with temporary_state({"session_id": "s1"}) as state_path:
+            args = query_args(state_path)
+            args.max_polls = 3
+            client = Client()
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(0, main.cmd_query(args))
+
+            self.assertEqual(4, client.status_calls)
+
     def test_query_http_success_old_snapshot_blocks_second_submission(self):
         class Client:
             def __init__(self):
                 self.calls = 0
+                self.status_calls = 0
 
             def get_session_status(self, _session_id):
+                self.status_calls += 1
                 return {
                     "status": "idle",
                     "ppt_status": "failed",
@@ -1317,7 +1479,10 @@ class WaitingUserInputTests(unittest.TestCase):
             client = Client()
             with mock.patch.object(main, "PPTClient", return_value=client):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(0, main.cmd_query(query_args(state_path)))
+                    args = query_args(state_path)
+                    args.max_polls = 3
+                    self.assertEqual(0, main.cmd_query(args))
+                self.assertEqual(4, client.status_calls)
                 with self.assertRaises(main.APIError):
                     main.cmd_query(query_args(state_path))
 
@@ -1566,8 +1731,174 @@ class WaitingUserInputTests(unittest.TestCase):
                 max_polls=1,
             )
             with mock.patch.object(main, "PPTClient", return_value=Client()):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    return_value={
+                        "local_path": str(
+                            pathlib.Path(directory, "result.pptx").resolve()
+                        ),
+                        "file_size": 128,
+                    },
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(0, main.cmd_export(args))
+
+            saved = main.load_state(str(state_path))
+            self.assertEqual(
+                str(pathlib.Path(directory, "result.pptx").resolve()),
+                saved["export"]["local_path"],
+            )
+
+    def test_status_success_automatically_exports_and_downloads(self):
+        class Client:
+            def get_session_status(self, _session_id):
+                return {
+                    "status": "idle",
+                    "is_finished": True,
+                    "ppt_status": "success",
+                }
+
+            def create_export_task(self, _session_id):
+                return {
+                    "status": "succeeded",
+                    "download_url": "https://example.com/result",
+                    "file_name": "result.pptx",
+                }
+
+        with temporary_state({"session_id": "s1"}) as state_path:
+            local_path = str(
+                pathlib.Path(state_path).with_name("result.pptx").resolve()
+            )
+            args = argparse.Namespace(
+                host=None,
+                token=None,
+                state_path=state_path,
+                poll_interval=0,
+                stop_max_polls=1,
+                export_max_polls=1,
+            )
+            with mock.patch.object(main, "PPTClient", return_value=Client()):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    return_value={
+                        "local_path": local_path,
+                        "file_size": 128,
+                    },
+                ):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(0, main.cmd_status(args))
+
+            saved = main.load_state(state_path)
+            self.assertEqual(local_path, saved["export"]["local_path"])
+            self.assertEqual(
+                local_path,
+                json.loads(output.getvalue())["export"]["local_path"],
+            )
+
+    def test_status_reuses_existing_local_export(self):
+        class Client:
+            def __init__(self):
+                self.export_calls = 0
+
+            def get_session_status(self, _session_id):
+                return {
+                    "status": "idle",
+                    "is_finished": True,
+                    "ppt_status": "success",
+                }
+
+            def create_export_task(self, _session_id):
+                self.export_calls += 1
+                raise AssertionError("不应重复创建导出任务")
+
+            def get_export_task(self, _session_id):
+                self.export_calls += 1
+                raise AssertionError("不应重复查询导出任务")
+
+        with tempfile.TemporaryDirectory() as directory:
+            local_path = pathlib.Path(directory, "existing.pptx")
+            local_path.write_bytes(b"existing")
+            state_path = str(pathlib.Path(directory, "state.json"))
+            main.save_state(
+                {
+                    "session_id": "s1",
+                    "export": {
+                        "status": "succeeded",
+                        "local_path": str(local_path),
+                        "file_size": local_path.stat().st_size,
+                    },
+                },
+                state_path,
+            )
+            args = argparse.Namespace(
+                host=None,
+                token=None,
+                state_path=state_path,
+                poll_interval=0,
+                stop_max_polls=1,
+                export_max_polls=1,
+            )
+            client = Client()
+            with mock.patch.object(main, "PPTClient", return_value=client):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(0, main.cmd_export(args))
+                    self.assertEqual(0, main.cmd_status(args))
+
+            self.assertEqual(0, client.export_calls)
+
+    def test_status_retries_saved_success_download_without_new_export(self):
+        class Client:
+            def get_session_status(self, _session_id):
+                return {
+                    "status": "idle",
+                    "is_finished": True,
+                    "ppt_status": "success",
+                }
+
+            def create_export_task(self, _session_id):
+                raise AssertionError("不应重复创建已成功的导出任务")
+
+            def get_export_task(self, _session_id):
+                raise AssertionError("不应重复查询已成功的导出任务")
+
+        with temporary_state(
+            {
+                "session_id": "s1",
+                "export": {
+                    "status": "succeeded",
+                    "download_url": "https://example.com/result",
+                    "file_name": "result.pptx",
+                },
+            }
+        ) as state_path:
+            local_path = str(
+                pathlib.Path(state_path).with_name("result.pptx").resolve()
+            )
+            args = argparse.Namespace(
+                host=None,
+                token=None,
+                state_path=state_path,
+                poll_interval=0,
+                stop_max_polls=1,
+                export_max_polls=1,
+            )
+            with mock.patch.object(main, "PPTClient", return_value=Client()):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    return_value={
+                        "local_path": local_path,
+                        "file_size": 128,
+                    },
+                ) as download:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(0, main.cmd_status(args))
+
+            download.assert_called_once()
+            saved = main.load_state(state_path)
+            self.assertEqual(local_path, saved["export"]["local_path"])
 
 
 if __name__ == "__main__":

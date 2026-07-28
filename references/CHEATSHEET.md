@@ -101,7 +101,7 @@ PPT 失败后继续追问：
 
 | 状态 | 含义 | Skill 动作 |
 | --- | --- | --- |
-| `running` | 后台处理中 | 继续轮询 |
+| `running` | 后台处理中 | 三轮后返回任务 ID，等待用户主动查询 |
 | `waiting_user_input` + valid `select_mode` | 等待模式选择 | 保存快照、stop、确认停止后提问 |
 | `waiting_user_input` + other/invalid | 服务端自动倒计时 | 默认放过并继续轮询 |
 | `terminating` | 正在停止 | 等待停止完成 |
@@ -109,7 +109,7 @@ PPT 失败后继续追问：
 | `paused` | 已暂停 | 通知用户 |
 | `idle` + `ppt_status=failed` + 非空 `ppt_last_message` | PPT 未生成，Agent 给出补充说明 | 展示消息，收集用户输入后用 `query` 继续轮询 |
 | `idle` + `ppt_status=failed` + 空消息 | PPT 未生成且无有效说明 | 报告失败，不追问、不导出 |
-| `idle` + `ppt_status=success` | PPT 生成成功 | 创建 PPTX 导出任务 |
+| `idle` + `ppt_status=success` | PPT 生成成功 | 自动导出、下载并返回本地路径 |
 | `error` | 执行失败 | 展示用户友好错误 |
 
 `select_mode` 结构有效条件：`options` 必须为列表，且每项都是带非空 `label`
@@ -158,7 +158,7 @@ PPT 失败后继续追问：
 | --- | --- |
 | `not_created` | 调用 POST 创建任务 |
 | `queued`、`running` | 继续 GET 轮询 |
-| `succeeded` | 返回 `download_url` |
+| `succeeded` | 自动下载并返回 `local_path` |
 | `failed` | 展示 `error_message`，按需重新 POST |
 
 `succeeded` 缺少有效 `download_url` 时按协议错误处理；`failed` 缺少错误信息时
@@ -166,7 +166,8 @@ PPT 失败后继续追问：
 
 ## download_url 使用说明
 
-导出 `succeeded` 时，响应中的 `download_url` 是有有效期的下载地址。
+导出 `succeeded` 时，脚本使用有有效期的 `download_url` 自动下载到状态文件
+所在目录，并保存绝对 `local_path`。
 
 重要提示：
 
@@ -246,7 +247,8 @@ Skill 和用户侧使用中文值。枚举 KEY 只用于对照，不作为请求
 
 - 参数类错误：提示用户补全或缩短输入。
 - 网络或单次请求超时：提示稍后重试；单次 HTTP 超时为 180 秒。
-- 完整生成超时：默认等待窗口约 1 小时，可调整轮询参数。
+- 长程生成：默认在约第 10、20、30 秒检查，之后返回任务 ID，等待用户主动
+  查询。
 - `waiting_user_input`：仅有效 `select_mode` 介入，其他情况默认放过。
 - 停止失败或停止超时：不要向用户提问。
 - 导出失败：展示 `error_message`，按需重新发起导出。

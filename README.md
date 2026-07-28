@@ -12,11 +12,12 @@
 - 介入追问时严格执行“先停止任务，再询问用户”
 - 其他、未知或无效追问默认放过，由服务端自动继续
 - PPT 生成失败且服务端给出说明时，支持在原会话中继续追问
-- 支持查询会话状态和异步导出 PPTX
-- 对用户隐藏 Token、`session_id`、问题指纹和本地状态文件
+- 支持查询会话状态，并在成功时自动导出和下载 PPTX
+- 对用户隐藏 Token、问题指纹和本地状态文件，使用 `session_id` 作为任务 ID
 
-完整 PPT 生成流程通常需要 20 分钟到 1 小时，默认生成轮询窗口为 1 小时。
-PPT Client 的单次 HTTP 请求超时保持为 180 秒。PPT Client 不支持
+完整 PPT 生成流程通常需要 20 分钟到 1 小时。创建、回答或追问后默认只在约
+第 10、20、30 秒检查三轮，之后由用户主动查询。PPT Client 的单次 HTTP 请求
+超时保持为 180 秒。PPT Client 不支持
 `outline` 参数，CLI 和请求体均不包含该字段。
 
 所有 `async_chat` 请求默认显式启用网页搜索和深度研究：
@@ -37,11 +38,11 @@ PPT Client 的单次 HTTP 请求超时保持为 180 秒。PPT Client 不支持
 2. 对中文分类参数执行 `normalize_category`。
 3. 创建 `open_chat_ppt_agent` 会话。
 4. 立即保存 `session_id`，再通过 `async_chat` 提交 `ppt_query`。
-5. 轮询会话状态。
+5. 在约第 10、20、30 秒检查会话状态，未完成则返回任务 ID。
 6. 任一状态入口发现有效 `select_mode` 时停止任务并向用户提问。
 7. 使用原会话提交 `ask_user_answer`。
 8. `idle + ppt_status=failed` 时展示 `ppt_last_message`，并用用户输入继续追问。
-9. 仅在 `idle + ppt_status=success` 时异步导出 PPTX，并返回下载地址。
+9. `status` 在 `idle + ppt_status=success` 时自动导出、下载并返回本地路径。
 
 OpenClaw 侧的触发依赖主要来自 `SKILL.md` 中的 `name`、`description` 和
 `metadata.clawdbot`。
@@ -120,11 +121,11 @@ python3 scripts/main.py generate \
 创建成功后，对用户使用明确的进度提示：
 
 ```text
-任务已创建，预计 20-60 分钟完成，稍后可查看进度。
+PPT 为长程任务，任务 ID：{session_id}。请稍后主动查询进度。
 ```
 
-默认轮询间隔为 5 秒、最多 720 次，对应约 1 小时的完整生成窗口。整体轮询时长由
-`poll_interval × max_polls` 决定；单次 HTTP 请求超时独立保持为 180 秒。
+默认轮询间隔为 10 秒、最多 3 次，分别在约第 10、20、30 秒检查。三轮后仍未
+完成会正常返回，不视为超时；单次 HTTP 请求超时独立保持为 180 秒。
 
 ### 2. 继续回答补充问题
 
@@ -186,7 +187,8 @@ HTTP 成功但状态接口仍返回提交前快照时进入 `resume_submitted`�
 确认超时，脚本进入 `stop_unknown`；必须先执行 `status` 对账，确认停止前不能
 向用户提问。
 
-以下情况全部默认放过，不调用 `stop`、不提问、不提交答案，只继续轮询：
+以下情况全部默认放过，不调用 `stop`、不提问、不提交答案，只在三轮检查窗口内
+继续查询：
 
 - `ask_type` 不是 `select_mode`
 - 未知或空的 `ask_type`
@@ -227,7 +229,7 @@ python3 scripts/main.py query \
   --input "请继续生成，并补充制造业落地案例"
 ```
 
-追问固定使用 `input_type=query`，提交后继续轮询。若 `ppt_last_message` 为空，
+追问固定使用 `input_type=query`，提交后检查三轮。若 `ppt_last_message` 为空，
 说明没有可展示的有效 Agent 文本；不得猜测追问内容，也不得导出。
 
 调用 `query` 前会先查询服务端最新状态。只有仍为
@@ -244,7 +246,8 @@ python3 scripts/main.py query \
   `idle + failed + 同一条消息` 不能证明请求未被接受。
 - `status` 观察到状态离开原失败快照或失败消息发生变化后，才完成对账。
 
-- `ppt_status=success`：创建并轮询 PPTX 导出任务：
+- `ppt_status=success`：`status` 自动创建或复用导出任务、下载 PPTX。也可显式
+  执行：
 
 ```bash
 python3 scripts/main.py export
@@ -254,8 +257,9 @@ python3 scripts/main.py export
 `status=idle`、`ppt_status=success` 时才创建导出任务。`is_finished=true`
 不能替代 `ppt_status=success`。
 
-导出成功时输出 `download_url`、`file_name` 和 `expires_at`。脚本当前返回下载地址，
-不自动下载文件。
+导出成功时自动保存到状态文件所在目录，输出 `download_url`、`file_name`、
+`expires_at`、`local_path` 和 `file_size`。重复执行 `status` 时会复用现存的
+非空本地文件，不重复导出或下载。
 
 导出状态为 `succeeded` 时必须包含非空字符串 `download_url`；`failed` 缺少
 错误信息时统一使用“导出任务失败”。
@@ -296,7 +300,7 @@ python3 scripts/main.py normalize-category audience "技术委员会"
 python3 scripts/main.py generate \
   --prompt "生成一份年度战略规划 PPT" \
   --poll-interval 10 \
-  --max-polls 360 \
+  --max-polls 3 \
   --stop-max-polls 60
 ```
 
@@ -367,22 +371,22 @@ collect_prompt
   → persist submitting
   → async_chat(ppt_query)
   → persist submitted
-  → poll_status
-      ├─ running → poll_status
+  → poll_status (最多三轮)
+      ├─ running → 三轮内继续；三轮后返回 session_id
       ├─ waiting_user_input + valid select_mode
       │    → persist snapshot
       │    → stop
       │    → wait stopped
       │    → ask user
       │    → async_chat(ask_user_answer)
-      │    → poll_status
+      │    → poll_status (最多三轮)
       ├─ waiting_user_input + other/invalid
       │    → pass through
-      │    → poll_status
+      │    → poll_status (最多三轮)
       ├─ idle + ppt_status=failed + ppt_last_message
       │    → show message
       │    → async_chat(query)
-      │    → poll_status
+      │    → poll_status (最多三轮)
       ├─ idle + ppt_status=success → export_task
       ├─ idle + ppt_status=failed + empty message → report failure
       └─ terminated/paused/error → end
@@ -419,7 +423,7 @@ ppt_mode = html
 - 仅处理 `ask_type=select_mode`，其他追问不会介入。
 - 多问题回答需要调用方构造 `--answers-json`。
 - 本地状态文件包含内部会话信息，不应展示给最终用户。
-- 当前脚本返回 PPTX 下载地址，不自动下载文件。
+- `status` 和 `export` 在成功后自动把 PPTX 下载到状态文件所在目录。
 - 不支持 `outline` 参数。
 - 不维护旧版 `/ppt_jobs`、`job_id`、任务列表或最近任务索引。
 - 不保留旧接口兼容逻辑。
@@ -427,9 +431,11 @@ ppt_mode = html
 ## 长任务建议
 
 - 完整 PPT 生成通常需要 20 分钟到 1 小时。
-- 默认生成和回答后的轮询窗口约 1 小时（5 秒 × 720 次）。
+- 默认只在约第 10、20、30 秒检查三轮，之后由用户主动执行 `status`。
 - PPT Client 的单次 HTTP 请求超时保持为 180 秒，不等同于完整流程超时。
-- 如需调整完整等待窗口，可修改 `--poll-interval` 或 `--max-polls`。
+- 如需调整前台检查窗口，可修改 `--poll-interval` 或 `--max-polls`。
+- Skill 不得为了守候长程任务而主动调大默认 `--max-polls`；仅在用户明确要求
+  更长前台等待时覆盖。
 - `waiting_user_input` 不是稳定暂停状态；服务端通常约 30 秒后自动继续。
 - 只有决定处理有效 `select_mode` 时才调用 `stop`。
 - 调用 `stop` 前必须保存完整问题快照。

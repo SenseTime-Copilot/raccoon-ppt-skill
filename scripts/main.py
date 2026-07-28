@@ -4,11 +4,13 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib import error, request
+from urllib.parse import urlparse
 
 
 class APIError(Exception):
@@ -45,14 +47,15 @@ DEFAULT_ROLE = "企业管理者 (CEO/总监/经理)"
 DEFAULT_SCENE = "工作汇报"
 DEFAULT_AUDIENCE = "投资人"
 DEFAULT_PAGE_COUNT_DESC = "5分钟 (约5-10页)"
-# 会话状态的默认轮询间隔，单位为秒。
-DEFAULT_POLL_INTERVAL = 5
-# 完整生成流程的默认轮询次数：5 秒 × 720 次，最长约 1 小时。
-DEFAULT_MAX_POLLS = 720
+# 前台状态检查的默认轮询间隔，单位为秒。
+DEFAULT_POLL_INTERVAL = 10
+# 创建、回答或追问后默认只检查三轮，
+# 避免长时间占用当前交互。
+DEFAULT_MAX_POLLS = 3
 # stop 后确认任务停止的最大轮询次数：
-# 5 秒 × 24 次，最长约 2 分钟。
+# 10 秒 × 24 次，最长约 4 分钟。
 DEFAULT_STOP_MAX_POLLS = 24
-# PPTX 导出任务的最大轮询次数：5 秒 × 120 次，最长约 10 分钟。
+# PPTX 导出任务的最大轮询次数：10 秒 × 120 次，最长约 20 分钟。
 DEFAULT_EXPORT_MAX_POLLS = 120
 # 未命中标准值或别名时，
 # 自定义 role、scene、audience 的最大字符数。
@@ -471,6 +474,146 @@ def validate_export_result(result: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def export_file_name(result: Dict[str, Any], session_id: str) -> str:
+    raw_name = result.get("file_name")
+    if isinstance(raw_name, str):
+        name = raw_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    else:
+        name = ""
+    if name in {"", ".", ".."}:
+        name = session_id
+    if not name.lower().endswith(".pptx"):
+        name += ".pptx"
+    return name
+
+
+def existing_local_export(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    export = state.get("export")
+    if not isinstance(export, dict):
+        return None
+    local_path = export.get("local_path")
+    if not isinstance(local_path, str) or not local_path.strip():
+        return None
+    path = Path(local_path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if not path.is_file() or size <= 0:
+        return None
+    result = dict(export)
+    result["local_path"] = str(path.resolve())
+    result["file_size"] = size
+    return result
+
+
+def download_export(
+    result: Dict[str, Any],
+    session_id: str,
+    state_path: str,
+) -> Dict[str, Any]:
+    download_url = result.get("download_url")
+    if not isinstance(download_url, str) or not download_url.strip():
+        raise APIError("导出成功响应缺少有效 download_url")
+    parsed_url = urlparse(download_url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        raise APIError("PPTX 下载地址必须是有效的 HTTP 或 HTTPS URL")
+
+    output_dir = Path(state_path).resolve().parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / export_file_name(result, session_id)
+    temporary_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=output_dir,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            with request.urlopen(
+                download_url, timeout=PPTClient.REQUEST_TIMEOUT
+            ) as response:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    temporary.write(chunk)
+        size = temporary_path.stat().st_size
+        if size <= 0:
+            raise APIError("PPTX 下载结果为空文件")
+        temporary_path.replace(target)
+    except APIError:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+    except (error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise APIError(f"PPTX 下载失败: {exc}") from exc
+
+    return {
+        "local_path": str(target.resolve()),
+        "file_size": target.stat().st_size,
+    }
+
+
+def deliver_export(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    existing = existing_local_export(state)
+    if existing is not None:
+        state["export"] = existing
+        return state
+
+    previous = state.get("export")
+    if isinstance(previous, dict) and previous.get("status") == "succeeded":
+        result = validate_export_result(previous)
+    elif (
+        isinstance(previous, dict)
+        and previous.get("status") in {"queued", "running"}
+    ):
+        result = validate_export_result(
+            client.get_export_task(state["session_id"])
+        )
+    else:
+        result = validate_export_result(
+            client.create_export_task(state["session_id"])
+        )
+
+    for _index in range(max_polls):
+        state["export"] = result
+        save_state(state, state_path)
+        if result.get("status") in {"succeeded", "failed"}:
+            break
+        if poll_interval:
+            time.sleep(poll_interval)
+        result = validate_export_result(
+            client.get_export_task(state["session_id"])
+        )
+
+    state["export"] = result
+    save_state(state, state_path)
+    if result.get("status") == "failed":
+        raise APIError(result.get("error_message") or "导出任务失败")
+    if result.get("status") == "succeeded":
+        result = {
+            **result,
+            **download_export(
+                result,
+                state["session_id"],
+                state_path,
+            ),
+        }
+        state["export"] = result
+        save_state(state, state_path)
+    return state
+
+
 def merge_status(state: Dict[str, Any], latest: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(state)
     merged.update(latest)
@@ -492,6 +635,21 @@ def merge_status(state: Dict[str, Any], latest: Dict[str, Any]) -> Dict[str, Any
 
 def print_json(data: Dict[str, Any]) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def add_long_running_notice(state: Dict[str, Any]) -> Dict[str, Any]:
+    state.pop("notice", None)
+    if (
+        state.get("status") not in STOPPED_STATUSES
+        and not state.get("is_finished")
+        and state.get("intervention_state") != "awaiting_answer"
+    ):
+        session_id = require_session_id(state)
+        state["notice"] = (
+            f"PPT 为长程任务，任务 ID：{session_id}。"
+            "请稍后主动查询进度。"
+        )
+    return state
 
 
 def format_api_error(exc: APIError) -> str:
@@ -651,6 +809,35 @@ def process_latest_session_state(
     return state
 
 
+def submission_progress_is_pending(state: Dict[str, Any]) -> bool:
+    query_origin = state.get("query_origin")
+    if (
+        state.get("query_state") == "submitted"
+        and isinstance(query_origin, dict)
+        and {
+            "status": state.get("status"),
+            "ppt_status": state.get("ppt_status"),
+            "ppt_last_message": state.get("ppt_last_message"),
+        }
+        == query_origin
+    ):
+        return True
+
+    resume_origin = state.get("resume_origin")
+    if (
+        state.get("intervention_state") == "resume_submitted"
+        and isinstance(resume_origin, dict)
+    ):
+        if progress_snapshot(state) == resume_origin.get("status_snapshot"):
+            return True
+        if should_intercept_waiting(state):
+            return (
+                question_key(state["session_id"], state["ask_user_info"])
+                == resume_origin.get("question_key")
+            )
+    return False
+
+
 def save_stop_recovery_state(
     state: Dict[str, Any],
     latest: Dict[str, Any],
@@ -735,18 +922,21 @@ def poll_session(
     session_id = state.get("session_id")
     if not session_id:
         raise APIError("缺少 session_id")
-    for index in range(max_polls):
+    for _index in range(max_polls):
+        if poll_interval:
+            time.sleep(poll_interval)
         latest = client.get_session_status(session_id)
         state = merge_status(state, latest)
         status = state.get("status")
-        if should_intercept_waiting(state):
+        progress_pending = submission_progress_is_pending(state)
+        if should_intercept_waiting(state) and not progress_pending:
             return state
         # 非 select_mode（含未知、缺失或结构无效）
         # 默认放过并继续轮询。
-        if status in STOPPED_STATUSES or state.get("is_finished"):
+        if (
+            status in STOPPED_STATUSES or state.get("is_finished")
+        ) and not progress_pending:
             return state
-        if index < max_polls - 1 and poll_interval:
-            time.sleep(poll_interval)
     return state
 
 
@@ -935,6 +1125,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         args.poll_interval,
         args.stop_max_polls,
     )
+    state = add_long_running_notice(state)
 
     save_state(state, args.state_path)
     print_json(state)
@@ -1002,17 +1193,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
         state.pop("resume_error", None)
         save_state(state, args.state_path)
         try:
-            latest = client.get_session_status(state["session_id"])
+            state = poll_session(
+                client,
+                state,
+                args.poll_interval,
+                args.max_polls,
+            )
         except APIError as status_exc:
             raise APIError(
                 "答案已提交，等待状态确认；暂时不要重复提交"
             ) from status_exc
 
-        state = reconcile_resume_state(state, latest)
+        state = reconcile_resume_state(state, state)
         save_state(state, args.state_path)
 
-    if state.get("status") == "running":
-        state = poll_session(client, state, args.poll_interval, args.max_polls)
     state = process_latest_session_state(
         client,
         state,
@@ -1020,6 +1214,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         args.poll_interval,
         getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
     )
+    state = add_long_running_notice(state)
 
     save_state(state, args.state_path)
     print_json(state)
@@ -1081,6 +1276,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL),
         getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
     )
+    if ppt_can_be_exported(state):
+        state = deliver_export(
+            client,
+            state,
+            args.state_path,
+            getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL),
+            getattr(args, "export_max_polls", DEFAULT_EXPORT_MAX_POLLS),
+        )
+    state = add_long_running_notice(state)
     save_state(state, args.state_path)
     print_json(state)
     return 0
@@ -1143,11 +1347,13 @@ def cmd_query(args: argparse.Namespace) -> int:
     state["query_state"] = "submitted"
     state.pop("query_error", None)
     save_state(state, args.state_path)
-    latest = client.get_session_status(state["session_id"])
-    state = merge_status(state, latest)
-    state = reconcile_query_state(state, latest)
-    if state.get("status") == "running":
-        state = poll_session(client, state, args.poll_interval, args.max_polls)
+    state = poll_session(
+        client,
+        state,
+        args.poll_interval,
+        args.max_polls,
+    )
+    state = reconcile_query_state(state, state)
     state = process_latest_session_state(
         client,
         state,
@@ -1155,6 +1361,7 @@ def cmd_query(args: argparse.Namespace) -> int:
         args.poll_interval,
         getattr(args, "stop_max_polls", DEFAULT_STOP_MAX_POLLS),
     )
+    state = add_long_running_notice(state)
 
     save_state(state, args.state_path)
     print_json(state)
@@ -1171,20 +1378,14 @@ def cmd_export(args: argparse.Namespace) -> int:
     if not ppt_can_be_exported(latest):
         raise APIError("仅当 PPT 生成状态为 success 时才能创建导出任务")
 
-    result = validate_export_result(
-        client.create_export_task(state["session_id"])
+    state = deliver_export(
+        client,
+        state,
+        args.state_path,
+        args.poll_interval,
+        args.max_polls,
     )
-    for index in range(args.max_polls):
-        if result.get("status") in {"succeeded", "failed"}:
-            break
-        if index < args.max_polls - 1 and args.poll_interval:
-            time.sleep(args.poll_interval)
-        result = validate_export_result(
-            client.get_export_task(state["session_id"])
-        )
-    state["export"] = result
-    save_state(state, args.state_path)
-    print_json(result)
+    print_json(state["export"])
     return 0
 
 
@@ -1240,6 +1441,9 @@ def main() -> int:
     )
     status.add_argument(
         "--stop-max-polls", type=int, default=DEFAULT_STOP_MAX_POLLS
+    )
+    status.add_argument(
+        "--export-max-polls", type=int, default=DEFAULT_EXPORT_MAX_POLLS
     )
     status.set_defaults(func=cmd_status)
 

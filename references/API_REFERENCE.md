@@ -7,10 +7,11 @@
 1. 用户发起完整 PPT 生成。
 2. 查询已有 PPT Agent 会话状态。
 3. 仅在 `ask_type=select_mode` 时介入服务端追问。
-4. 对话完成后异步导出 PPTX。
+4. 对话完成后异步导出并下载 PPTX。
 
-本 Skill 不向最终用户暴露 Token、`session_id`、问题指纹或本地状态文件。
-当前版本使用 Agent Session OpenAPI，不保留旧 `/ppt_jobs` 接口兼容逻辑。
+本 Skill 不向最终用户暴露 Token、问题指纹或本地状态文件。`session_id` 作为
+PPT 任务 ID 提供给用户。当前版本使用 Agent Session OpenAPI，不保留旧
+`/ppt_jobs` 接口兼容逻辑。
 
 ## 2. 最小输入模型
 
@@ -70,7 +71,11 @@
   "resume_error": "string",
   "pending_ask_user_info": {},
   "pending_question_key": "string",
-  "export": {}
+  "export": {
+    "status": "succeeded",
+    "local_path": "/absolute/path/result.pptx",
+    "file_size": 123456
+  }
 }
 ```
 
@@ -125,7 +130,8 @@
 - `stop_retryable` 表示停止明确失败且原问题仍有效，`status` 会重新尝试停止。
 - `stop_unknown` 表示停止结果无法确认或停止确认超时，必须先通过 `status`
   对账；确认停止前不得向用户提问。
-- 内部状态不得直接展示给最终用户。
+- 内部状态不得直接展示给最终用户；只提取任务 ID、用户问题、失败消息和最终
+  本地文件路径。
 
 ## 4. 接口定义
 
@@ -341,15 +347,16 @@ collect_prompt
 
 生成和回答后的默认轮询：
 
-- 间隔：5 秒。
-- 最大次数：720。
-- 完整窗口：约 1 小时。
+- 间隔：10 秒。
+- 最大次数：3。
+- 检查时点：约第 10、20、30 秒。
 - 单次 HTTP 请求超时：180 秒。
 
-完整 PPT 生成通常需要 20 分钟到 1 小时。完整流程等待窗口和单次 HTTP 请求
+完整 PPT 生成通常需要 20 分钟到 1 小时。三轮后仍未完成时正常返回
+`session_id`，等待用户稍后主动执行 `status`；前台检查窗口和单次 HTTP 请求
 超时是两个独立概念。
 
-停止确认默认每 5 秒轮询一次、最多 24 次。导出默认每 5 秒轮询一次、最多
+停止确认默认每 10 秒轮询一次、最多 24 次。导出默认每 10 秒轮询一次、最多
 120 次。
 
 `waiting_user_input` 通常伴随约 30 秒服务端倒计时：
@@ -373,12 +380,12 @@ collect_prompt
 ## 7. 对用户的话术约束
 
 - 创建后说明完整生成通常需要 20 分钟到 1 小时。
-- `running` 时只说明仍在生成，不暴露内部状态字段。
+- `running` 三轮后提供 `session_id` 作为任务 ID，请用户稍后主动查询。
 - 仅在有效 `select_mode` 已停止后，把问题和选项改写成自然语言。
 - 其他 `ask_type` 不向用户提问。
-- 导出成功时直接提供 `download_url`。
+- `status` 发现成功后自动导出下载，并提供本地绝对路径。
 - 失败时不输出堆栈，只给用户可理解的原因。
-- 不展示状态文件路径和内部会话标识。
+- 不展示状态文件路径；会话标识仅作为 PPT 任务 ID 展示。
 
 ## 8. 命令行入口约定
 
@@ -396,22 +403,22 @@ python3 scripts/main.py export
 
 其中：
 
-- `generate` 创建会话、提交 `ppt_query`、轮询并保存状态。
+- `generate` 创建会话、提交 `ppt_query`、检查三轮并保存状态。
 - `generate` 在会话创建和异步提交后分别持久化，确保异常时仍可用 `status`
   恢复。
 - `resume` 只处理已经停止且等待回答的 `select_mode`。
-- `status` 查询状态文件对应的会话。
+- `status` 查询状态文件对应的会话，成功时自动导出和下载。
 - `query` 仅在 `idle + ppt_status=failed + ppt_last_message` 时提交用户补充
-  输入，并继续轮询。
+  输入，并检查三轮。
 - `normalize-category` 检查中文分类归一化。
-- `export` 创建或复用 PPTX 导出任务并轮询。
+- `export` 创建或复用 PPTX 导出任务，成功后自动下载。
 
 ## 9. OpenClaw 响应模板
 
 ### 9.1 正在生成
 
 ```text
-任务已创建，预计 20-60 分钟完成，稍后可查看进度。
+PPT 为长程任务，任务 ID：{session_id}。请稍后主动查询进度。
 ```
 
 ### 9.2 需要模式选择
@@ -426,13 +433,13 @@ python3 scripts/main.py export
 ### 9.3 已完成
 
 ```text
-PPT 内容已生成完成，正在导出 PPTX。
+PPT 内容已生成完成，正在自动导出并下载 PPTX。
 ```
 
 ### 9.4 导出成功
 
 ```text
-PPT 已导出完成，可直接下载：{download_url}
+PPT 已导出并保存到：{local_path}
 ```
 
 ### 9.5 失败

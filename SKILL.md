@@ -29,8 +29,8 @@ metadata:
 Skill 调用最新版 PPT Agent OpenAPI。
 
 必须使用 Skill 自带的 `scripts/main.py`，不得手工拼装 HTTP 请求。完整 PPT
-生成通常需要 20 分钟到 1 小时，默认轮询窗口为 1 小时；单次 HTTP 请求超时保持
-为 180 秒。
+生成通常需要 20 分钟到 1 小时；创建、回答或追问后只在约第 10、20、30 秒检查
+三轮，之后由用户主动查询。单次 HTTP 请求超时保持为 180 秒。
 
 ## 快速判断:何时使用本 Skill
 
@@ -52,14 +52,15 @@ Skill 调用最新版 PPT Agent OpenAPI。
 
 交互原则：
 
-1. 使用自然语言交互，不向最终用户暴露 Token、`session_id`、问题指纹或本地
-   状态文件路径。
+1. 使用自然语言交互，不向最终用户暴露 Token、问题指纹或本地状态文件路径。
+   创建长程任务后必须向用户提供 `session_id` 作为 PPT 任务 ID。
 2. 必须使用 `scripts/main.py`，不要自行调用 OpenAPI。
 3. 只有 `ask_user_info.ask_type == "select_mode"` 且问题结构有效时才介入
    `waiting_user_input`。
 4. 介入顺序必须是：保存问题快照、调用 `stop`、确认停止、向用户提问、调用
    `resume`。
-5. 其他、未知、空或无效追问全部默认放过：不停止、不提问、不回答，只继续轮询。
+5. 其他、未知、空或无效追问全部默认放过：不停止、不提问、不回答，只在三轮
+   检查窗口内继续查询。
    有效结构要求 `options` 为列表，且其中每一项都是带非空 `label` 的对象；
    `allow_free_text=true` 时允许空列表。
 
@@ -78,13 +79,14 @@ Skill 调用最新版 PPT Agent OpenAPI。
 时间和状态原则：
 
 11. 完整生成预计 20 分钟到 1 小时。
-12. `generate` 和 `resume` 默认每 5 秒轮询一次、最多 720 次。
+12. `generate`、`resume` 和 `query` 默认间隔 10 秒检查一次、最多 3 次；
+    三轮后停止主动检查，返回 `session_id` 并请用户稍后主动查询。
 13. 单次 HTTP 请求超时为 180 秒，不等同于完整流程超时。
 14. 服务端 `waiting_user_input` 通常约 30 秒后自动按随机值继续。
 15. `idle` 时必须检查 `ppt_status`：只有 `ppt_status=success` 才进入 PPTX
     导出，`is_finished=true` 不能替代该条件。
 16. `idle + ppt_status=failed + ppt_last_message` 时，先把
-    `ppt_last_message` 展示给用户；取得补充输入后调用 `query`，并继续轮询。
+    `ppt_last_message` 展示给用户；取得补充输入后调用 `query`，并检查三轮。
 17. 创建会话成功后必须立即持久化 `session_id`；若生成请求提交结果不确定，
     使用 `status` 对账，不得重新执行 `generate`。
 18. `query` 以 HTTP 返回结果判断提交成功。服务端明确拒绝时由用户决定是否
@@ -100,7 +102,8 @@ Skill 调用最新版 PPT Agent OpenAPI。
     `select_mode`，并保留回答后立即出现的新问题。
 23. 创建会话请求前保存 `session_creating` 和 `client_request_id`；进入
     `session_create_unknown` 后禁止自动重试。
-24. 导出 `succeeded` 必须包含非空 `download_url`。
+24. 导出 `succeeded` 必须包含非空 `download_url`；`status` 和 `export`
+    随后自动下载到状态文件所在目录，并向用户提供本地绝对路径。
 
 ## 环境变量检查
 
@@ -198,14 +201,14 @@ python3 scripts/main.py generate \
 → 立即保存 session_id
 → async_chat 提交 ppt_query
 → 再次保存提交结果
-→ 轮询会话状态
+→ 在约第 10、20、30 秒检查会话状态
 → 保存本地状态
 ```
 
 创建成功后主动告诉用户：
 
 ```text
-任务已创建，预计 20-60 分钟完成，稍后可查看进度。
+PPT 为长程任务，任务 ID：{session_id}。请稍后主动查询进度。
 ```
 
 默认状态文件是 `./output/ppt_session_state.json`。多个任务必须使用不同的
@@ -255,8 +258,8 @@ python3 scripts/main.py resume \
 后两种状态均禁止重复提交。只有 `status` 观察到状态离开原快照，才清理待回答
 信息。旧 `idle`、`terminated` 或相同 `is_finished` 不能单独证明答案已接受。
 
-如果 `waiting_user_input` 不满足有效 `select_mode` 条件，继续轮询，不向用户
-展示服务端问题。
+如果 `waiting_user_input` 不满足有效 `select_mode` 条件，在三轮检查窗口内继续
+查询，不向用户展示服务端问题。
 
 上述处理适用于所有入口。`resume` 清理旧答案时必须保留最新响应中的新
 `ask_user_info`，并继续执行保存快照、停止和等待回答流程。
@@ -275,8 +278,9 @@ python3 scripts/main.py query \
   --input "请继续生成，并补充制造业落地案例"
 ```
 
-`query` 使用 `input_type=query` 提交用户输入，并在提交后继续轮询。只有返回
-`idle + ppt_status=success` 后才能导出：
+`query` 使用 `input_type=query` 提交用户输入，并在提交后检查三轮。用户后续
+主动执行 `status`；当返回 `idle + ppt_status=success` 时，`status` 自动完成
+导出和下载。也可以显式执行：
 
 ```bash
 python3 scripts/main.py export
@@ -292,21 +296,21 @@ python3 scripts/main.py export
 
 ## 输出规则
 
-- `running`：说明仍在生成，继续轮询。
-- 创建成功或进入 `running` 后，提示用户：“任务已创建，预计 20-60 分钟完成，
-  稍后可查看进度。”
+- `running`：三轮检查内继续；三轮后返回任务 ID，请用户稍后主动查询。
+- 创建成功或三轮后仍未完成，提示用户：“PPT 为长程任务，任务 ID：
+  {session_id}。请稍后主动查询进度。”
 - `waiting_user_input + valid select_mode`：仅在脚本已经保存快照、调用
   `stop` 并确认停止后，向用户展示问题。
-- `waiting_user_input + other/invalid`：不对用户提问，继续轮询。
+- `waiting_user_input + other/invalid`：不对用户提问，三轮内继续查询。
 - `terminating`：等待停止完成。
 - `idle + ppt_status=failed + ppt_last_message`：展示消息，收集用户输入后调用
-  `query`，随后继续轮询。
+  `query`，随后检查三轮。
 - `idle + ppt_status=failed` 且消息为空：说明生成失败，不猜测追问内容，不导出。
-- `idle + ppt_status=success`：允许调用 `export`。
+- `idle + ppt_status=success`：`status` 自动导出并下载到本地。
 - `terminated`、`paused`：用自然语言说明任务已停止或暂停。
 - `error`：展示用户可理解的错误，不输出堆栈。
 - 导出 `queued`、`running`：继续轮询。
-- 导出 `succeeded`：向用户提供 `download_url`。
+- 导出 `succeeded`：自动下载并向用户提供 `local_path` 绝对路径。
 - 导出 `failed`：展示 `error_message`，按需重新调用 `export`。
 - `resume` 明确失败且服务端仍处于停止态：恢复为 `awaiting_answer`，允许重试。
 - `resume` 写入结果不确定：进入 `resume_unknown`；HTTP 成功但只看到旧停止
@@ -324,21 +328,22 @@ python3 scripts/main.py export
 - `query_unknown`：网络异常导致追问结果无法确认；必须执行 `status` 对账，
   在观察到新轮次证据前禁止重复提交。
 
-脚本当前只返回下载地址，不自动下载 PPTX 文件。
-
 ## 轮询规则
 
-1. `generate` 和 `resume` 默认使用 `--poll-interval 5 --max-polls 720`，
-   对应约 1 小时完整等待窗口。
+1. `generate`、`resume` 和 `query` 默认使用
+   `--poll-interval 10 --max-polls 3`，分别在约第 10、20、30 秒检查。
 2. 单次 HTTP 请求超时保持为 180 秒。
-3. `running` 时继续轮询。
-4. 非 `select_mode` 的 `waiting_user_input` 继续轮询，等待服务端自动恢复。
+3. 三轮后仍为 `running` 时停止主动检查，提供任务 ID，由用户稍后执行
+   `status`。
+4. 非 `select_mode` 的 `waiting_user_input` 仅在三轮窗口内继续查询，等待服务端
+   自动恢复。
 5. 有效 `select_mode` 立即保存快照并调用 `stop`。
 6. `terminating` 时等待进入 `idle`、`terminated`、`paused` 或 `error`。
 7. `idle` 时按 `ppt_status` 决定继续追问、报告失败或导出。
-8. `query` 提交后继续使用同一套生成轮询规则。
-9. 完整等待窗口可用 `--poll-interval`、`--max-polls` 调整。
-10. 导出默认每 5 秒轮询一次、最多 120 次。
+8. `query` 提交后继续使用同一套三轮检查规则。
+9. 前台检查窗口可用 `--poll-interval`、`--max-polls` 调整，但 Skill 不得为
+   守候长程任务主动调大默认次数，除非用户明确要求。
+10. PPTX 导出任务独立使用导出轮询：默认每 10 秒一次、最多 120 次。
 
 ## 禁止行为
 
@@ -364,7 +369,7 @@ python3 scripts/main.py export
 - 不得在会话未完成时创建 PPTX 导出任务。
 - 不得仅凭 `idle` 或 `is_finished=true` 创建导出任务。
 - 不得忽略非空的 `ppt_last_message`，或使用非 `query` 类型继续失败会话。
-- 不得向用户暴露内部会话和本地状态信息。
+- 除作为任务 ID 的 `session_id` 外，不得向用户暴露内部会话字段或本地状态文件。
 - 不得只因加载了本 Skill 就自动发起远程任务。
 
 ## 完整对话示例
@@ -374,7 +379,7 @@ python3 scripts/main.py export
 ```text
 用户：帮我做一份介绍 AI 编程工具的 PPT
 助手：[使用默认中文参数执行 generate]
-助手：任务已创建，预计 20-60 分钟完成，稍后可查看进度。
+助手：PPT 为长程任务，任务 ID：{session_id}。请稍后主动查询进度。
 ```
 
 用户明确指定参数时，按其中文语义调用：
@@ -409,18 +414,18 @@ python3 scripts/main.py export
 助手：[执行 status]
 助手：生成还需要你补充目标行业和案例偏好。
 用户：面向制造业管理者，加入两个落地案例
-助手：[执行 query --input "面向制造业管理者，加入两个落地案例"，继续轮询]
+助手：[执行 query --input "面向制造业管理者，加入两个落地案例"，检查三轮]
 助手：[status 返回 idle + ppt_status=success]
-助手：PPT 内容已经生成完成，正在导出 PPTX。
-助手：[执行 export]
-助手：PPT 已导出完成，可下载：{download_url}
+助手：[status 自动导出并下载 PPTX]
+助手：PPT 已保存到：{local_path}
 ```
 
 ## 注意事项
 
 不要做：
 
-- 不要暴露 Token、`session_id`、问题指纹或状态文件路径。
+- 不要暴露 Token、问题指纹或状态文件路径；长程任务必须提供 `session_id`
+  作为任务 ID。
 - 不要用旧版任务接口或旧命令。
 - 不要把枚举 KEY 当作请求值。
 - 不要先询问用户再调用 `stop`。
@@ -434,7 +439,7 @@ python3 scripts/main.py export
 - 保留 `normalize_category` 的 alias、exact、passthrough 行为。
 - 对有效 `select_mode` 先停止再提问。
 - 对其他追问默认放过。
-- 会话完成后再导出，并只向用户提供可用下载链接。
+- 会话完成后自动导出和下载，并向用户提供本地绝对路径。
 
 ## 参考文档
 
