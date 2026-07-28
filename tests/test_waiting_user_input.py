@@ -91,6 +91,46 @@ def generate_args(state_path):
 
 
 class WaitingUserInputTests(unittest.TestCase):
+    def test_client_uses_pptx_api_routes(self):
+        client = main.PPTClient.__new__(main.PPTClient)
+        captured = []
+
+        def fake_request(method, path, payload=None):
+            captured.append((method, path))
+            if path.endswith("/status"):
+                return {"status": "idle"}
+            if path.endswith("/export_task"):
+                return {"status": "queued"}
+            if method == "POST" and path.endswith("/sessions"):
+                return {"session_id": "s1"}
+            return {}
+
+        client._request = fake_request
+        client.create_session("标题")
+        client.get_session_status("s1")
+        client.async_chat("s1", "ppt_query", {"input": "生成 PPT"})
+        client.stop_session("s1")
+        client.create_export_task("s1")
+        client.get_export_task("s1")
+
+        self.assertEqual(
+            [
+                ("POST", "/agent/pptx/sessions"),
+                ("GET", "/agent/pptx/sessions/s1/status"),
+                ("POST", "/agent/pptx/sessions/s1/async_chat"),
+                ("POST", "/agent/pptx/sessions/s1/stop"),
+                (
+                    "POST",
+                    "/agent/pptx/sessions/s1/artifacts/export_task",
+                ),
+                (
+                    "GET",
+                    "/agent/pptx/sessions/s1/artifacts/export_task",
+                ),
+            ],
+            captured,
+        )
+
     def test_http_error_formats_code_message_and_detail(self):
         client = main.PPTClient.__new__(main.PPTClient)
         client.host = "https://example.com"
@@ -114,7 +154,7 @@ class WaitingUserInputTests(unittest.TestCase):
             main.request, "urlopen", side_effect=http_error
         ):
             with self.assertRaises(main.APIError) as raised:
-                client._request("POST", "/agent/sessions", {})
+                client._request("POST", "/agent/pptx/sessions", {})
 
         self.assertEqual(
             "[code=internal_server_error]生成失败: PPT Agent unavailable",
@@ -137,7 +177,7 @@ class WaitingUserInputTests(unittest.TestCase):
 
         with mock.patch.object(main.request, "urlopen", return_value=response):
             with self.assertRaises(main.APIError) as raised:
-                client._request("POST", "/agent/sessions", {})
+                client._request("POST", "/agent/pptx/sessions", {})
 
         self.assertEqual(
             "[code=40001]参数错误: scene 不支持",

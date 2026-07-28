@@ -411,7 +411,7 @@ class PPTClient:
     def create_session(self, title: str) -> Dict[str, Any]:
         result = self._request(
             "POST",
-            "/agent/sessions",
+            "/agent/pptx/sessions",
             {"title": title.strip(), "agent_type": AGENT_TYPE},
         )
         session_id = result.get("session_id")
@@ -427,7 +427,7 @@ class PPTClient:
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
-            f"/agent/sessions/{session_id}/async_chat",
+            f"/agent/pptx/sessions/{session_id}/async_chat",
             {
                 "input_type": input_type,
                 "payload": payload,
@@ -437,23 +437,23 @@ class PPTClient:
         )
 
     def get_session_status(self, session_id: str) -> Dict[str, Any]:
-        result = self._request("GET", f"/agent/sessions/{session_id}/status")
+        result = self._request("GET", f"/agent/pptx/sessions/{session_id}/status")
         if result.get("status") not in SESSION_STATUSES:
             raise APIError("会话状态响应缺少有效 status")
         return result
 
     def stop_session(self, session_id: str) -> Dict[str, Any]:
-        return self._request("POST", f"/agent/sessions/{session_id}/stop")
+        return self._request("POST", f"/agent/pptx/sessions/{session_id}/stop")
 
     def create_export_task(self, session_id: str) -> Dict[str, Any]:
         result = self._request(
-            "POST", f"/agent/sessions/{session_id}/artifacts/ppt/export_task"
+            "POST", f"/agent/pptx/sessions/{session_id}/artifacts/export_task"
         )
         return validate_export_result(result)
 
     def get_export_task(self, session_id: str) -> Dict[str, Any]:
         result = self._request(
-            "GET", f"/agent/sessions/{session_id}/artifacts/ppt/export_task"
+            "GET", f"/agent/pptx/sessions/{session_id}/artifacts/export_task"
         )
         return validate_export_result(result)
 

@@ -395,12 +395,12 @@ collect_prompt
 ## 当前接口
 
 ```text
-POST /api/open/office/v2/agent/sessions
-POST /api/open/office/v2/agent/sessions/{session_id}/async_chat
-GET  /api/open/office/v2/agent/sessions/{session_id}/status
-POST /api/open/office/v2/agent/sessions/{session_id}/stop
-POST /api/open/office/v2/agent/sessions/{session_id}/artifacts/ppt/export_task
-GET  /api/open/office/v2/agent/sessions/{session_id}/artifacts/ppt/export_task
+POST /api/open/office/v2/agent/pptx/sessions
+POST /api/open/office/v2/agent/pptx/sessions/{session_id}/async_chat
+GET  /api/open/office/v2/agent/pptx/sessions/{session_id}/status
+POST /api/open/office/v2/agent/pptx/sessions/{session_id}/stop
+POST /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
+GET  /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
 ```
 
 鉴权：

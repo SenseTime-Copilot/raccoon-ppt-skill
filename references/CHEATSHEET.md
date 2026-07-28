@@ -16,12 +16,12 @@ $RACCOON_API_HOST/api/open/office/v2
 
 | 功能 | 方法 | 路径 |
 | --- | --- | --- |
-| 创建 Agent 会话 | POST | `/agent/sessions` |
-| 发起异步对话 | POST | `/agent/sessions/{session_id}/async_chat` |
-| 查询会话状态 | GET | `/agent/sessions/{session_id}/status` |
-| 停止当前对话 | POST | `/agent/sessions/{session_id}/stop` |
-| 创建或复用 PPTX 导出任务 | POST | `/agent/sessions/{session_id}/artifacts/ppt/export_task` |
-| 查询 PPTX 导出任务 | GET | `/agent/sessions/{session_id}/artifacts/ppt/export_task` |
+| 创建 Agent 会话 | POST | `/agent/pptx/sessions` |
+| 发起异步对话 | POST | `/agent/pptx/sessions/{session_id}/async_chat` |
+| 查询会话状态 | GET | `/agent/pptx/sessions/{session_id}/status` |
+| 停止当前对话 | POST | `/agent/pptx/sessions/{session_id}/stop` |
+| 创建或复用 PPTX 导出任务 | POST | `/agent/pptx/sessions/{session_id}/artifacts/export_task` |
+| 查询 PPTX 导出任务 | GET | `/agent/pptx/sessions/{session_id}/artifacts/export_task` |
 
 ## 最小请求体
 

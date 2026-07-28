@@ -150,7 +150,7 @@ $RACCOON_API_HOST/api/open/office/v2
 ### 4.1 创建会话
 
 ```http
-POST /api/open/office/v2/agent/sessions
+POST /api/open/office/v2/agent/pptx/sessions
 ```
 
 请求体：
@@ -176,7 +176,7 @@ POST /api/open/office/v2/agent/sessions
 ### 4.2 发起异步对话
 
 ```http
-POST /api/open/office/v2/agent/sessions/{session_id}/async_chat
+POST /api/open/office/v2/agent/pptx/sessions/{session_id}/async_chat
 ```
 
 首次生成：
@@ -240,7 +240,7 @@ PPT 生成失败后的追问：
 ### 4.3 查询会话状态
 
 ```http
-GET /api/open/office/v2/agent/sessions/{session_id}/status
+GET /api/open/office/v2/agent/pptx/sessions/{session_id}/status
 ```
 
 `waiting_user_input` 响应包含原始 `ask_user_info`：
@@ -296,7 +296,7 @@ GET /api/open/office/v2/agent/sessions/{session_id}/status
 ### 4.4 停止对话
 
 ```http
-POST /api/open/office/v2/agent/sessions/{session_id}/stop
+POST /api/open/office/v2/agent/pptx/sessions/{session_id}/stop
 ```
 
 请求无 body。仅在 Skill 决定介入有效 `select_mode` 时调用。
@@ -304,8 +304,8 @@ POST /api/open/office/v2/agent/sessions/{session_id}/stop
 ### 4.5 创建和查询导出任务
 
 ```http
-POST /api/open/office/v2/agent/sessions/{session_id}/artifacts/ppt/export_task
-GET  /api/open/office/v2/agent/sessions/{session_id}/artifacts/ppt/export_task
+POST /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
+GET  /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
 ```
 
 调用 POST 前必须先查询最新会话状态；只有 `status=idle` 且
