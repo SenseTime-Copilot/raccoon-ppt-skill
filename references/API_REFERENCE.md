@@ -73,9 +73,13 @@ PPT 任务 ID 提供给用户。当前版本使用 Agent Session OpenAPI，不�
   "pending_question_key": "string",
   "export": {
     "status": "succeeded",
+    "generation": 1,
     "local_path": "/absolute/path/result.pptx",
     "file_size": 123456
-  }
+  },
+  "force_export_state": "none|force_export_submitting|force_export_polling|force_export_unknown|force_export_failed",
+  "force_export_baseline_generation": 1,
+  "force_export_claimed_generation": 2
 }
 ```
 
@@ -309,8 +313,48 @@ GET  /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
 ```
 
 调用 POST 前必须先查询最新会话状态；只有 `status=idle` 且
-`ppt_status=success` 时才允许创建或复用当前最新 PPT 源版本的导出任务。
-GET 查询导出状态。
+`ppt_status=success` 时才允许导出。
+
+普通导出使用空请求体，`status` 和 `export` 会复用当前最新 PPT 源版本的最新
+服务端任务及有效本地文件。只有用户明确要求“重新导出、重新生成 PPTX、不复用
+旧文件”时才使用：
+
+```bash
+python3 scripts/main.py export --force
+```
+
+其 POST 请求体为：
+
+```json
+{
+  "force_regenerate": true
+}
+```
+
+服务端最新任务为 `succeeded` 或 `failed` 时，force 创建新的 `generation`
+和独立 OSS 文件；最新任务为 `queued` 或 `running` 时可以复用 active
+generation。GET 始终只查询当前源版本的最新任务。
+
+响应的 `generation` 规则：
+
+| 状态/场景 | `generation` |
+| --- | --- |
+| `not_created` | 必须为 `0` |
+| `queued`、`running`、`succeeded`、`failed` | 必须为正整数 |
+| 普通 POST 或 GET | 返回服务端最新 generation |
+| force 命中 active 任务 | 可返回 baseline generation |
+| force 在终态后新建 | 返回大于 baseline 的新 generation |
+
+force POST 结果未知时，CLI 保存 baseline，后续 `status` 或再次执行
+`export --force` 只发 GET，绝不自动重发 POST。GET 返回更大 generation，或
+返回与 baseline 相同的 `queued/running`，才可认领该 generation；相同的终态、
+更小 generation 或认领后的 generation 漂移都保持 unknown，不把结果归因于
+本次重导出。并发与重复命令使用同一状态文件锁，并优先恢复 pending force
+状态。
+
+新 generation 成功下载后才更新 `export.local_path`，文件名带
+`.generation-{generation}`。POST、轮询或下载失败均保留旧本地 PPTX 和旧成功
+记录，不得把旧文件报告为本次重导出成功。
 
 ## 5. 状态机
 
@@ -399,6 +443,7 @@ python3 scripts/main.py status
 python3 scripts/main.py query --input "..."
 python3 scripts/main.py normalize-category role "老板"
 python3 scripts/main.py export
+python3 scripts/main.py export --force
 ```
 
 其中：
@@ -411,7 +456,9 @@ python3 scripts/main.py export
 - `query` 仅在 `idle + ppt_status=failed + ppt_last_message` 时提交用户补充
   输入，并检查三轮。
 - `normalize-category` 检查中文分类归一化。
-- `export` 创建或复用 PPTX 导出任务，成功后自动下载。
+- `export` 复用最新 PPTX 导出任务和有效本地文件，成功后自动下载。
+- `export --force` 仅用于用户明确要求不复用旧文件的重导出；结果未知时重复
+  命令只执行 GET + `generation` 对账，不重发 POST。
 
 ## 9. OpenClaw 响应模板
 
@@ -441,6 +488,9 @@ PPT 内容已生成完成，正在自动导出并下载 PPTX。
 ```text
 PPT 已导出并保存到：{local_path}
 ```
+
+只有新 generation 已成功下载时，才使用这句话报告强制重导出成功；失败时保留
+旧本地 PPTX，但不得把旧路径作为本次结果。
 
 ### 9.5 失败
 

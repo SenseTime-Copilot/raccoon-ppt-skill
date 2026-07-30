@@ -3,14 +3,26 @@
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib import error, request
 from urllib.parse import urlparse
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 
 class APIError(Exception):
@@ -42,6 +54,23 @@ SESSION_STATUSES = {
     "error",
 }
 EXPORT_STATUSES = {"not_created", "queued", "running", "succeeded", "failed"}
+FORCE_EXPORT_PENDING_STATES = {
+    "force_export_submitting",
+    "force_export_polling",
+    "force_export_unknown",
+}
+FORCE_EXPORT_STATES = FORCE_EXPORT_PENDING_STATES | {
+    "force_export_failed",
+    "none",
+}
+FORCE_EXPORT_SCHEMA_VERSION = 1
+FORCE_EXPORT_CONTEXT_FIELDS = {
+    "force_export",
+    "force_export_baseline_generation",
+    "force_export_claimed_generation",
+    "force_export_error",
+    "force_export_schema_version",
+}
 DEFAULT_STATE_PATH = "./output/ppt_session_state.json"
 DEFAULT_ROLE = "企业管理者 (CEO/总监/经理)"
 DEFAULT_SCENE = "工作汇报"
@@ -222,9 +251,39 @@ def normalize_category(kind: str, value: str) -> Dict[str, str]:
 def save_state(state: Dict[str, Any], path: str) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    temporary_path: Optional[Path] = None
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
     )
+    temporary_path = Path(temporary_name)
+    try:
+        set_private_file_permissions(file_descriptor, temporary_path)
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary:
+            json.dump(state, temporary, ensure_ascii=False, indent=2)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, target)
+        temporary_path = None
+        if hasattr(os, "O_DIRECTORY"):
+            directory_descriptor: Optional[int] = None
+            try:
+                directory_descriptor = os.open(
+                    target.parent,
+                    os.O_RDONLY | os.O_DIRECTORY,
+                )
+                os.fsync(directory_descriptor)
+            except OSError:
+                pass
+            finally:
+                if directory_descriptor is not None:
+                    os.close(directory_descriptor)
+    except Exception:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def load_state(path: str) -> Dict[str, Any]:
@@ -232,6 +291,96 @@ def load_state(path: str) -> Dict[str, Any]:
     if not isinstance(state, dict):
         raise APIError("状态文件根节点必须是对象")
     return state
+
+
+def set_private_file_permissions(
+    descriptor: int,
+    path: Path,
+) -> None:
+    if hasattr(os, "fchmod"):
+        os.fchmod(descriptor, 0o600)
+    elif hasattr(os, "chmod"):
+        os.chmod(path, 0o600)
+
+
+def select_file_lock_backend(
+    platform_name: Optional[str] = None,
+) -> str:
+    platform_name = os.name if platform_name is None else platform_name
+    if platform_name == "nt":
+        if _msvcrt is not None:
+            return "windows"
+    elif _fcntl is not None:
+        return "posix"
+    raise APIError("当前平台不支持安全文件锁，无法操作状态文件")
+
+
+def acquire_file_lock(descriptor: int, backend: str) -> None:
+    if backend == "posix":
+        if _fcntl is None:
+            raise APIError("当前平台不支持安全文件锁，无法操作状态文件")
+        _fcntl.flock(
+            descriptor,
+            _fcntl.LOCK_EX | _fcntl.LOCK_NB,
+        )
+        return
+    if backend == "windows":
+        if _msvcrt is None:
+            raise APIError("当前平台不支持安全文件锁，无法操作状态文件")
+        if os.fstat(descriptor).st_size < 1:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            os.write(descriptor, b"\0")
+            os.fsync(descriptor)
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        _msvcrt.locking(descriptor, _msvcrt.LK_NBLCK, 1)
+        return
+    raise APIError("未知文件锁后端，无法操作状态文件")
+
+
+def release_file_lock(descriptor: int, backend: str) -> None:
+    if backend == "posix":
+        if _fcntl is None:
+            raise APIError("当前平台不支持安全文件锁，无法释放状态文件")
+        _fcntl.flock(descriptor, _fcntl.LOCK_UN)
+        return
+    if backend == "windows":
+        if _msvcrt is None:
+            raise APIError("当前平台不支持安全文件锁，无法释放状态文件")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        _msvcrt.locking(descriptor, _msvcrt.LK_UNLCK, 1)
+        return
+    raise APIError("未知文件锁后端，无法释放状态文件")
+
+
+@contextmanager
+def state_command_lock(state_path: str):
+    target = Path(state_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f".{target.name}.lock")
+    lock_descriptor = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR,
+        0o600,
+    )
+    locked = False
+    backend: Optional[str] = None
+    try:
+        set_private_file_permissions(lock_descriptor, lock_path)
+        backend = select_file_lock_backend()
+        try:
+            acquire_file_lock(lock_descriptor, backend)
+        except OSError as exc:
+            raise APIError(
+                "该状态文件正在操作，请稍后重试"
+            ) from exc
+        locked = True
+        yield
+    finally:
+        try:
+            if locked and backend is not None:
+                release_file_lock(lock_descriptor, backend)
+        finally:
+            os.close(lock_descriptor)
 
 
 def require_session_id(state: Dict[str, Any]) -> str:
@@ -445,11 +594,22 @@ class PPTClient:
     def stop_session(self, session_id: str) -> Dict[str, Any]:
         return self._request("POST", f"/agent/pptx/sessions/{session_id}/stop")
 
-    def create_export_task(self, session_id: str) -> Dict[str, Any]:
-        result = self._request(
-            "POST", f"/agent/pptx/sessions/{session_id}/artifacts/export_task"
-        )
-        return validate_export_result(result)
+    def create_export_task(
+        self, session_id: str, force_regenerate: bool = False
+    ) -> Dict[str, Any]:
+        path = f"/agent/pptx/sessions/{session_id}/artifacts/export_task"
+        if force_regenerate:
+            result = self._request(
+                "POST", path, {"force_regenerate": True}
+            )
+        else:
+            result = self._request("POST", path)
+        try:
+            return validate_export_result(result)
+        except APIError as exc:
+            if force_regenerate:
+                exc.outcome_unknown = True
+            raise
 
     def get_export_task(self, session_id: str) -> Dict[str, Any]:
         result = self._request(
@@ -462,6 +622,7 @@ def validate_export_result(result: Dict[str, Any]) -> Dict[str, Any]:
     status = result.get("status")
     if status not in EXPORT_STATUSES:
         raise APIError("导出任务响应缺少有效 status")
+    export_generation(result)
     if status == "succeeded":
         download_url = result.get("download_url")
         if not isinstance(download_url, str) or not download_url.strip():
@@ -472,6 +633,20 @@ def validate_export_result(result: Dict[str, Any]) -> Dict[str, Any]:
             result = dict(result)
             result["error_message"] = "导出任务失败"
     return result
+
+
+def export_generation(result: Dict[str, Any]) -> int:
+    generation = result.get("generation")
+    if isinstance(generation, bool) or not isinstance(generation, int):
+        raise APIError("导出任务响应缺少有效 generation（必须为整数）")
+    if generation < 0:
+        raise APIError("导出任务响应 generation 不能小于 0")
+    if result.get("status") == "not_created":
+        if generation != 0:
+            raise APIError("导出任务未创建时 generation 必须为 0")
+    elif generation == 0:
+        raise APIError("导出任务已创建时 generation 必须大于 0")
+    return generation
 
 
 def export_file_name(result: Dict[str, Any], session_id: str) -> str:
@@ -485,6 +660,18 @@ def export_file_name(result: Dict[str, Any], session_id: str) -> str:
     if not name.lower().endswith(".pptx"):
         name += ".pptx"
     return name
+
+
+def force_export_file_name(
+    result: Dict[str, Any],
+    session_id: str,
+) -> str:
+    generation = export_generation(result)
+    ordinary_name = Path(export_file_name(result, session_id))
+    return (
+        f"{ordinary_name.stem}.generation-{generation}"
+        f"{ordinary_name.suffix}"
+    )
 
 
 def existing_local_export(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -617,6 +804,546 @@ def deliver_export(
         state["export"] = result
         save_state(state, state_path)
     return state
+
+
+def force_export_unknown_error(message: str) -> APIError:
+    message = sanitize_force_error_text(message)
+    return APIError(
+        f"{message}。请稍后查询导出状态，暂时不要重复提交强制导出",
+        outcome_unknown=True,
+    )
+
+
+def force_export_result_is_claimable(
+    result: Dict[str, Any], baseline_generation: int
+) -> bool:
+    generation = export_generation(result)
+    if generation > baseline_generation:
+        return True
+    return (
+        generation == baseline_generation
+        and result.get("status") in {"queued", "running"}
+    )
+
+
+def save_force_export_unknown(
+    state: Dict[str, Any],
+    state_path: str,
+    message: str,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    message = sanitize_force_error_text(message)
+    state["force_export_state"] = "force_export_unknown"
+    state["force_export_error"] = message
+    if result is not None:
+        state["force_export"] = result
+    save_state(state, state_path)
+
+
+def sanitize_force_error_text(message: str) -> str:
+    sanitized = re.sub(
+        r"https?://[^\s]+",
+        "[已隐藏地址]",
+        str(message),
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"(?i)\bBearer\s+\S+",
+        "Bearer [已隐藏凭证]",
+        sanitized,
+    )
+
+
+def safe_force_api_error(exc: APIError) -> str:
+    return sanitize_force_error_text(format_api_error(exc))
+
+
+def safe_force_api_exception(exc: APIError) -> APIError:
+    return APIError(
+        sanitize_force_error_text(exc.message or "请求失败"),
+        code=exc.code,
+        outcome_unknown=exc.outcome_unknown,
+    )
+
+
+def sanitize_force_export_result(
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    if result.get("status") != "failed":
+        return result
+    sanitized = dict(result)
+    sanitized["error_message"] = sanitize_force_error_text(
+        result.get("error_message") or "导出任务失败"
+    )
+    return sanitized
+
+
+def force_export_claimed_generation(
+    state: Dict[str, Any],
+) -> Optional[int]:
+    generation = state.get("force_export_claimed_generation")
+    if generation is None:
+        return None
+    if (
+        isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation <= 0
+    ):
+        raise APIError("强制导出状态缺少有效 claimed generation")
+    return generation
+
+
+def fail_pending_force_state(
+    state: Dict[str, Any],
+    state_path: str,
+    message: str,
+) -> None:
+    state["force_export_state"] = "force_export_unknown"
+    state["force_export_error"] = message
+    save_state(state, state_path)
+    raise force_export_unknown_error(message)
+
+
+def validate_pending_force_state(
+    state: Dict[str, Any],
+    state_path: str,
+) -> bool:
+    force_state = state.get("force_export_state")
+    if force_state is None:
+        if any(field in state for field in FORCE_EXPORT_CONTEXT_FIELDS):
+            fail_pending_force_state(
+                state,
+                state_path,
+                "强制导出上下文字段缺少对应状态",
+            )
+        return False
+    if not isinstance(force_state, str) or force_state not in FORCE_EXPORT_STATES:
+        fail_pending_force_state(
+            state,
+            state_path,
+            "强制导出状态包含未知枚举值",
+        )
+    if force_state == "none":
+        if any(field in state for field in FORCE_EXPORT_CONTEXT_FIELDS):
+            fail_pending_force_state(
+                state,
+                state_path,
+                "已清理强制导出状态仍包含上下文字段",
+            )
+        return False
+    if force_state == "force_export_failed":
+        return False
+
+    schema_version = state.get("force_export_schema_version")
+    if schema_version is not None and (
+        isinstance(schema_version, bool)
+        or schema_version != FORCE_EXPORT_SCHEMA_VERSION
+    ):
+        fail_pending_force_state(
+            state,
+            state_path,
+            "强制导出状态包含未知 schema version",
+        )
+
+    baseline_generation = state.get("force_export_baseline_generation")
+    if (
+        isinstance(baseline_generation, bool)
+        or not isinstance(baseline_generation, int)
+        or baseline_generation < 0
+    ):
+        fail_pending_force_state(
+            state,
+            state_path,
+            "强制导出状态缺少有效 baseline generation",
+        )
+
+    try:
+        claimed_generation = force_export_claimed_generation(state)
+    except APIError as exc:
+        fail_pending_force_state(state, state_path, exc.message)
+    if (
+        claimed_generation is not None
+        and claimed_generation < baseline_generation
+    ):
+        fail_pending_force_state(
+            state,
+            state_path,
+            "强制导出 claimed generation 小于 baseline generation",
+        )
+
+    result = state.get("force_export")
+    if result is not None:
+        if not isinstance(result, dict):
+            fail_pending_force_state(
+                state,
+                state_path,
+                "强制导出任务响应不是对象",
+            )
+        try:
+            result = validate_export_result(result)
+        except APIError:
+            fail_pending_force_state(
+                state,
+                state_path,
+                "强制导出任务响应不符合协议",
+            )
+
+    if claimed_generation is not None:
+        if result is None:
+            fail_pending_force_state(
+                state,
+                state_path,
+                "已认领强制导出缺少任务响应",
+            )
+        if export_generation(result) != claimed_generation:
+            fail_pending_force_state(
+                state,
+                state_path,
+                "强制导出任务 generation 与 claimed generation 不一致",
+            )
+    elif force_state == "force_export_polling":
+        if schema_version == FORCE_EXPORT_SCHEMA_VERSION:
+            fail_pending_force_state(
+                state,
+                state_path,
+                "新版强制导出轮询状态缺少 claimed generation",
+            )
+        if (
+            result is None
+            or result.get("status") == "not_created"
+            or export_generation(result) < baseline_generation
+        ):
+            fail_pending_force_state(
+                state,
+                state_path,
+                "旧版强制导出轮询状态无法安全认领 generation",
+            )
+        state["force_export_claimed_generation"] = export_generation(result)
+        state["force_export_schema_version"] = FORCE_EXPORT_SCHEMA_VERSION
+        save_state(state, state_path)
+
+    return True
+
+
+def validate_force_export_download(
+    downloaded: Dict[str, Any],
+) -> Dict[str, Any]:
+    local_path = downloaded.get("local_path")
+    file_size = downloaded.get("file_size")
+    if not isinstance(local_path, str) or not local_path.strip():
+        raise APIError("强制导出的 PPTX 未成功落地")
+    if (
+        isinstance(file_size, bool)
+        or not isinstance(file_size, int)
+        or file_size <= 0
+    ):
+        raise APIError("强制导出的 PPTX 为空文件")
+    path = Path(local_path)
+    try:
+        actual_size = path.stat().st_size
+    except OSError as exc:
+        raise APIError("强制导出的 PPTX 未成功落地") from exc
+    if not path.is_file() or actual_size <= 0:
+        raise APIError("强制导出的 PPTX 为空文件")
+    result = dict(downloaded)
+    result["local_path"] = str(path.resolve())
+    result["file_size"] = actual_size
+    return result
+
+
+def poll_and_download_force_export(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    result = state.get("force_export")
+    if not isinstance(result, dict):
+        message = "强制导出状态缺少可恢复的任务响应"
+        save_force_export_unknown(state, state_path, message)
+        raise force_export_unknown_error(message)
+    result = sanitize_force_export_result(validate_export_result(result))
+    try:
+        claimed_generation = force_export_claimed_generation(state)
+    except APIError as exc:
+        save_force_export_unknown(state, state_path, exc.message)
+        raise force_export_unknown_error(exc.message) from exc
+    if claimed_generation is None:
+        message = "强制导出轮询状态尚未安全认领 generation"
+        save_force_export_unknown(state, state_path, message)
+        raise force_export_unknown_error(message)
+    if export_generation(result) != claimed_generation:
+        message = "强制导出任务与已认领 generation 不一致"
+        save_force_export_unknown(state, state_path, message)
+        raise force_export_unknown_error(message)
+
+    for _index in range(max_polls):
+        state["force_export_state"] = "force_export_polling"
+        state["force_export"] = result
+        save_state(state, state_path)
+        if result.get("status") in {"succeeded", "failed"}:
+            break
+        if poll_interval:
+            time.sleep(poll_interval)
+        try:
+            next_result = sanitize_force_export_result(
+                validate_export_result(
+                    client.get_export_task(state["session_id"])
+                )
+            )
+        except APIError as exc:
+            message = (
+                "已认领强制导出代次，但轮询查询失败: "
+                f"{safe_force_api_error(exc)}"
+            )
+            save_force_export_unknown(state, state_path, message)
+            raise force_export_unknown_error(message) from exc
+        if export_generation(next_result) != claimed_generation:
+            message = "强制导出轮询返回了其他 generation"
+            save_force_export_unknown(
+                state,
+                state_path,
+                message,
+            )
+            raise force_export_unknown_error(message)
+        result = next_result
+
+    state["force_export"] = result
+    state["force_export_state"] = "force_export_polling"
+    save_state(state, state_path)
+    if result.get("status") == "failed":
+        state["force_export_state"] = "force_export_failed"
+        state["force_export_error"] = (
+            result.get("error_message") or "导出任务失败"
+        )
+        save_state(state, state_path)
+        raise APIError(result.get("error_message") or "导出任务失败")
+    if result.get("status") != "succeeded":
+        return state
+
+    try:
+        download_result = {
+            **result,
+            "file_name": force_export_file_name(
+                result,
+                state["session_id"],
+            ),
+        }
+        downloaded = validate_force_export_download(
+            download_export(
+                download_result,
+                state["session_id"],
+                state_path,
+            )
+        )
+    except APIError as exc:
+        state["force_export_error"] = safe_force_api_error(exc)
+        save_state(state, state_path)
+        raise safe_force_api_exception(exc) from exc
+    state["export"] = {**result, **downloaded}
+    state["force_export_state"] = "none"
+    state.pop("force_export", None)
+    state.pop("force_export_baseline_generation", None)
+    state.pop("force_export_claimed_generation", None)
+    state.pop("force_export_error", None)
+    state.pop("force_export_schema_version", None)
+    save_state(state, state_path)
+    return state
+
+
+def claim_force_export_result(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    result: Dict[str, Any],
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    result = sanitize_force_export_result(validate_export_result(result))
+    baseline_generation = state.get("force_export_baseline_generation")
+    if (
+        isinstance(baseline_generation, bool)
+        or not isinstance(baseline_generation, int)
+        or baseline_generation < 0
+    ):
+        message = "强制导出状态缺少有效 baseline generation"
+        save_force_export_unknown(state, state_path, message, result)
+        raise force_export_unknown_error(message)
+    if not force_export_result_is_claimable(result, baseline_generation):
+        message = (
+            "无法确认当前服务端导出代次属于本次强制导出"
+        )
+        save_force_export_unknown(state, state_path, message, result)
+        raise force_export_unknown_error(message)
+
+    state["force_export_state"] = "force_export_polling"
+    state["force_export"] = result
+    state["force_export_claimed_generation"] = export_generation(result)
+    state["force_export_schema_version"] = FORCE_EXPORT_SCHEMA_VERSION
+    state.pop("force_export_error", None)
+    save_state(state, state_path)
+    return poll_and_download_force_export(
+        client,
+        state,
+        state_path,
+        poll_interval,
+        max_polls,
+    )
+
+
+def reconcile_force_export_unknown(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    baseline_generation = state.get("force_export_baseline_generation")
+    if (
+        isinstance(baseline_generation, bool)
+        or not isinstance(baseline_generation, int)
+        or baseline_generation < 0
+    ):
+        message = "强制导出状态缺少有效 baseline generation"
+        save_force_export_unknown(state, state_path, message)
+        raise force_export_unknown_error(message)
+
+    try:
+        result = sanitize_force_export_result(
+            validate_export_result(
+                client.get_export_task(state["session_id"])
+            )
+        )
+    except APIError as exc:
+        message = (
+            "强制导出结果未知，且状态对账失败: "
+            f"{safe_force_api_error(exc)}"
+        )
+        save_force_export_unknown(state, state_path, message)
+        raise force_export_unknown_error(message) from exc
+
+    try:
+        claimed_generation = force_export_claimed_generation(state)
+    except APIError as exc:
+        save_force_export_unknown(state, state_path, exc.message)
+        raise force_export_unknown_error(exc.message) from exc
+    if claimed_generation is not None:
+        if export_generation(result) != claimed_generation:
+            message = "强制导出对账结果与已认领 generation 不一致"
+            save_force_export_unknown(state, state_path, message)
+            raise force_export_unknown_error(message)
+        state["force_export_state"] = "force_export_polling"
+        state["force_export"] = result
+        state.pop("force_export_error", None)
+        save_state(state, state_path)
+        return poll_and_download_force_export(
+            client,
+            state,
+            state_path,
+            poll_interval,
+            max_polls,
+        )
+
+    return claim_force_export_result(
+        client,
+        state,
+        state_path,
+        result,
+        poll_interval,
+        max_polls,
+    )
+
+
+def start_force_export(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    state["force_export_schema_version"] = FORCE_EXPORT_SCHEMA_VERSION
+    try:
+        baseline = validate_export_result(
+            client.get_export_task(state["session_id"])
+        )
+    except APIError as exc:
+        state["force_export_state"] = "force_export_failed"
+        state["force_export_error"] = (
+            f"读取强制导出 baseline 失败: {safe_force_api_error(exc)}"
+        )
+        save_state(state, state_path)
+        raise safe_force_api_exception(exc) from exc
+
+    state["force_export_state"] = "force_export_submitting"
+    state["force_export_baseline_generation"] = export_generation(baseline)
+    state.pop("force_export", None)
+    state.pop("force_export_claimed_generation", None)
+    state.pop("force_export_error", None)
+    save_state(state, state_path)
+    try:
+        result = validate_export_result(
+            client.create_export_task(
+                state["session_id"], force_regenerate=True
+            )
+        )
+    except APIError as exc:
+        state["force_export_error"] = safe_force_api_error(exc)
+        if not exc.outcome_unknown:
+            state["force_export_state"] = "force_export_failed"
+            save_state(state, state_path)
+            raise safe_force_api_exception(exc) from exc
+        state["force_export_state"] = "force_export_unknown"
+        save_state(state, state_path)
+        return reconcile_force_export_unknown(
+            client,
+            state,
+            state_path,
+            poll_interval,
+            max_polls,
+        )
+
+    return claim_force_export_result(
+        client,
+        state,
+        state_path,
+        result,
+        poll_interval,
+        max_polls,
+    )
+
+
+def resume_force_export(
+    client: PPTClient,
+    state: Dict[str, Any],
+    state_path: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Dict[str, Any]:
+    if not validate_pending_force_state(state, state_path):
+        raise APIError("当前没有可恢复的强制导出任务")
+    force_state = state.get("force_export_state")
+    if force_state == "force_export_polling":
+        return poll_and_download_force_export(
+            client,
+            state,
+            state_path,
+            poll_interval,
+            max_polls,
+        )
+    if force_state == "force_export_submitting":
+        state["force_export_state"] = "force_export_unknown"
+        state["force_export_error"] = (
+            "上次强制导出在提交阶段中断，提交结果未知"
+        )
+        save_state(state, state_path)
+    return reconcile_force_export_unknown(
+        client,
+        state,
+        state_path,
+        poll_interval,
+        max_polls,
+    )
 
 
 def merge_status(state: Dict[str, Any], latest: Dict[str, Any]) -> Dict[str, Any]:
@@ -1226,10 +1953,22 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def cmd_status_unlocked(args: argparse.Namespace) -> int:
     client = PPTClient(args.host, args.token)
     state = load_state(args.state_path)
     require_session_id(state)
+    if validate_pending_force_state(state, args.state_path):
+        state = resume_force_export(
+            client,
+            state,
+            args.state_path,
+            getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL),
+            getattr(args, "export_max_polls", DEFAULT_EXPORT_MAX_POLLS),
+        )
+        save_state(state, args.state_path)
+        print_json(state)
+        return 0
+
     latest = client.get_session_status(state["session_id"])
     if (
         state.get("generation_state") in {"submitting", "generate_unknown"}
@@ -1293,6 +2032,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     save_state(state, args.state_path)
     print_json(state)
     return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    with state_command_lock(args.state_path):
+        return cmd_status_unlocked(args)
 
 
 def cmd_query(args: argparse.Namespace) -> int:
@@ -1373,25 +2117,51 @@ def cmd_query(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_export(args: argparse.Namespace) -> int:
+def cmd_export_unlocked(args: argparse.Namespace) -> int:
     client = PPTClient(args.host, args.token)
     state = load_state(args.state_path)
     require_session_id(state)
+    if validate_pending_force_state(state, args.state_path):
+        state = resume_force_export(
+            client,
+            state,
+            args.state_path,
+            args.poll_interval,
+            args.max_polls,
+        )
+        print_json(state)
+        return 0
+
     latest = client.get_session_status(state["session_id"])
     state = merge_status(state, latest)
     save_state(state, args.state_path)
     if not ppt_can_be_exported(latest):
         raise APIError("仅当 PPT 生成状态为 success 时才能创建导出任务")
 
-    state = deliver_export(
-        client,
-        state,
-        args.state_path,
-        args.poll_interval,
-        args.max_polls,
-    )
-    print_json(state["export"])
+    if getattr(args, "force", False):
+        state = start_force_export(
+            client,
+            state,
+            args.state_path,
+            args.poll_interval,
+            args.max_polls,
+        )
+        print_json(state.get("force_export") or state["export"])
+    else:
+        state = deliver_export(
+            client,
+            state,
+            args.state_path,
+            args.poll_interval,
+            args.max_polls,
+        )
+        print_json(state["export"])
     return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    with state_command_lock(args.state_path):
+        return cmd_export_unlocked(args)
 
 
 def cmd_normalize_category(args: argparse.Namespace) -> int:
@@ -1476,6 +2246,14 @@ def main() -> int:
         "--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL
     )
     export.add_argument("--max-polls", type=int, default=DEFAULT_EXPORT_MAX_POLLS)
+    export.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "请求强制重新导出；最新任务为终态时新建代次，"
+            "排队或运行中时复用活动代次"
+        ),
+    )
     export.set_defaults(func=cmd_export)
 
     args = parser.parse_args()

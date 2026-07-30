@@ -13,6 +13,7 @@
 - 其他、未知或无效追问默认放过，由服务端自动继续
 - PPT 生成失败且服务端给出说明时，支持在原会话中继续追问
 - 支持查询会话状态，并在成功时自动导出和下载 PPTX
+- 普通导出复用最新任务和有效本地文件，用户明确要求时可强制创建新导出代次
 - 对用户隐藏 Token、问题指纹和本地状态文件，使用 `session_id` 作为任务 ID
 
 完整 PPT 生成流程通常需要 20 分钟到 1 小时。创建、回答或追问后默认只在约
@@ -264,6 +265,30 @@ python3 scripts/main.py export
 导出状态为 `succeeded` 时必须包含非空字符串 `download_url`；`failed` 缺少
 错误信息时统一使用“导出任务失败”。
 
+#### 普通导出与强制重新导出
+
+普通 `status` 和 `export` 自动复用服务端当前源版本的最新导出任务，以及状态
+文件中仍有效的本地 PPTX。用户明确说“重新导出”“重新生成 PPTX”或“不复用旧
+文件”时，才运行：
+
+```bash
+python3 scripts/main.py export --force
+```
+
+`--force` 向 POST 发送 `{"force_regenerate": true}`。服务端最新任务为
+`succeeded` 或 `failed` 时创建新的 `generation` 和独立 OSS 文件；最新任务
+仍为 `queued` 或 `running` 时可以复用该 active generation。响应中的
+`not_created` 对应 `generation=0`，其他状态的 `generation` 必须为正整数。
+
+force POST 超时、断网或返回结果未知时，CLI 保存 baseline generation。再次
+执行同一个 `export --force`（也可执行 `status`）会先恢复待确认状态，只调用
+GET，并按 baseline、claimed generation 对账；绝不自动重发 force POST。
+并发和重复命令由同一状态文件的锁与恢复状态保护。
+
+旧本地 PPTX 在新 generation 成功下载前始终保留。强制导出的文件名带
+`.generation-{generation}`，使用独立路径；新导出、轮询或下载失败时继续保留
+旧成功记录，且不得把旧 `local_path` 报告为本次重导出成功。
+
 ## 调试命令（可选）
 
 查看所有命令：
@@ -424,6 +449,8 @@ ppt_mode = html
 - 多问题回答需要调用方构造 `--answers-json`。
 - 本地状态文件包含内部会话信息，不应展示给最终用户。
 - `status` 和 `export` 在成功后自动把 PPTX 下载到状态文件所在目录。
+- 普通导出复用最新服务端任务和有效本地文件；明确要求重新生成时使用
+  `export --force`。
 - 不支持 `outline` 参数。
 - 不维护旧版 `/ppt_jobs`、`job_id`、任务列表或最近任务索引。
 - 不保留旧接口兼容逻辑。
@@ -454,6 +481,8 @@ ppt_mode = html
   必须返回已知 `status`，导出接口必须返回合法导出状态。
 - 会话完成后再调用 `export`，不要在 PPT 尚未生成完成时创建导出任务。
 - `idle` 只表示当前对话轮次结束；必须以 `ppt_status=success` 判断 PPT 可导出。
+- force POST 结果未知时只允许 GET 并按 `generation` 对账，不得重发 POST；
+  新结果失败时保留旧本地 PPTX。
 - `idle + ppt_status=failed` 且有 `ppt_last_message` 时，先展示消息并收集用户
   输入，再调用 `query` 继续原会话。
 - 多个并行任务应使用不同的 `--state-path`，避免状态文件互相覆盖。

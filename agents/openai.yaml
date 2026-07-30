@@ -87,12 +87,25 @@ instructions: |
      - Apply this handling after generate, resume, query, and status. Preserve
        a newly returned question when clearing the previous answer.
 
-  6. `status` automatically delivers the file only after status=idle and
-     ppt_status=success. `export` remains available for an explicit retry.
-     - queued/running: continue the separate PPTX export-task polling
-     - succeeded: download to the state file directory and provide local_path
-       - missing or invalid download_url is an API error
-     - failed: show error_message
+  6. Decide between ordinary export and forced re-export from the user's intent.
+     - `status` and ordinary `export` reuse the latest server export task and a
+       valid local PPTX. They deliver only after status=idle and
+       ppt_status=success.
+     - Only when the user explicitly says "重新导出", "重新生成 PPTX", or
+       "不复用旧文件", run `python3 scripts/main.py export --force`.
+     - `--force` sends {"force_regenerate": true}. A terminal latest task
+       creates a new generation with an independent OSS object; queued/running
+       may reuse the active generation.
+     - If the force POST result is unknown, run `export --force` again or
+       `status`: the CLI must recover pending state using GET-only generation
+       reconciliation and must never automatically resend the POST. State
+       recovery and locking protect repeated or concurrent commands.
+     - queued/running: continue GET polling; succeeded: download and provide
+       local_path; failed: show error_message.
+     - Keep the old local PPTX until the new generation is downloaded. If
+       export or download fails, never report the old local_path as this
+       re-export's success.
+     - A missing or invalid download_url is an API error.
 
   7. Never expose tokens, question keys, or local state-file paths. Provide
      session_id as the PPT task ID and provide the downloaded PPTX local_path.
@@ -107,3 +120,6 @@ examples:
 
   - user: "把刚才的 PPT 导出"
     assistant: "调用 status；成功时自动导出下载并返回 local_path"
+
+  - user: "重新导出刚才的 PPTX，不要复用旧文件"
+    assistant: "调用 python3 scripts/main.py export --force；若 POST 结果未知，只 GET 并按 generation 对账，不重发 POST，失败时保留旧文件"

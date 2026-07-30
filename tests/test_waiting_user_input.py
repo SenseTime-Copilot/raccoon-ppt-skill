@@ -5,6 +5,8 @@ import io
 import json
 import pathlib
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -90,6 +92,103 @@ def generate_args(state_path):
     )
 
 
+def export_args(state_path, force=False):
+    return argparse.Namespace(
+        host=None,
+        token=None,
+        state_path=state_path,
+        poll_interval=0,
+        max_polls=1,
+        force=force,
+    )
+
+
+def status_args(state_path):
+    return argparse.Namespace(
+        host=None,
+        token=None,
+        state_path=state_path,
+        poll_interval=0,
+        stop_max_polls=1,
+        export_max_polls=1,
+    )
+
+
+class ScriptedForceClient:
+    def __init__(self, export_gets, force_result=None, force_error=None):
+        self.export_gets = list(export_gets)
+        self.force_result = force_result
+        self.force_error = force_error
+        self.force_calls = 0
+        self.ordinary_create_calls = 0
+        self.export_get_calls = 0
+
+    def get_session_status(self, _session_id):
+        return {
+            "status": "idle",
+            "is_finished": True,
+            "ppt_status": "success",
+        }
+
+    def get_export_task(self, _session_id):
+        self.export_get_calls += 1
+        result = self.export_gets.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def create_export_task(self, _session_id, force_regenerate=False):
+        if not force_regenerate:
+            self.ordinary_create_calls += 1
+            raise AssertionError("force workflow 不应创建普通导出任务")
+        self.force_calls += 1
+        if self.force_error is not None:
+            raise self.force_error
+        return self.force_result
+
+
+def save_old_export_state(directory, force_fields=None, generation=1):
+    old_path = pathlib.Path(directory, "old.pptx")
+    old_path.write_bytes(b"old-pptx")
+    state = {
+        "session_id": "s1",
+        "status": "idle",
+        "ppt_status": "success",
+        "export": {
+            "status": "succeeded",
+            "generation": generation,
+            "download_url": "https://example.com/old",
+            "local_path": str(old_path.resolve()),
+            "file_size": old_path.stat().st_size,
+        },
+    }
+    if force_fields:
+        state.update(force_fields)
+    state_path = str(pathlib.Path(directory, "state.json"))
+    main.save_state(state, state_path)
+    return state_path, old_path
+
+
+def successful_force_download(
+    directory, content=b"new-pptx", claimed_generation=None
+):
+    def download(result, _session_id, _state_path):
+        if claimed_generation is not None:
+            saved = main.load_state(_state_path)
+            assert (
+                saved["force_export_claimed_generation"]
+                == claimed_generation
+            )
+        target = pathlib.Path(directory, "new.pptx")
+        target.write_bytes(content)
+        return {
+            "local_path": str(target.resolve()),
+            "file_size": target.stat().st_size,
+        }
+
+    return download
+
+
 class WaitingUserInputTests(unittest.TestCase):
     def test_client_uses_pptx_api_routes(self):
         client = main.PPTClient.__new__(main.PPTClient)
@@ -100,7 +199,7 @@ class WaitingUserInputTests(unittest.TestCase):
             if path.endswith("/status"):
                 return {"status": "idle"}
             if path.endswith("/export_task"):
-                return {"status": "queued"}
+                return {"status": "queued", "generation": 1}
             if method == "POST" and path.endswith("/sessions"):
                 return {"session_id": "s1"}
             return {}
@@ -218,6 +317,97 @@ class WaitingUserInputTests(unittest.TestCase):
                 with self.assertRaises(main.APIError):
                     client.get_session_status("s1")
 
+    def test_create_export_task_without_force_keeps_empty_request_body(self):
+        client = main.PPTClient.__new__(main.PPTClient)
+        client._request = mock.Mock(
+            return_value={"status": "queued", "generation": 1}
+        )
+
+        result = client.create_export_task("s1")
+
+        client._request.assert_called_once_with(
+            "POST", "/agent/pptx/sessions/s1/artifacts/export_task"
+        )
+        self.assertEqual(1, result["generation"])
+
+    def test_create_export_task_with_force_sends_force_regenerate_body(self):
+        client = main.PPTClient.__new__(main.PPTClient)
+        client._request = mock.Mock(
+            return_value={"status": "queued", "generation": 2}
+        )
+
+        result = client.create_export_task("s1", force_regenerate=True)
+
+        client._request.assert_called_once_with(
+            "POST",
+            "/agent/pptx/sessions/s1/artifacts/export_task",
+            {"force_regenerate": True},
+        )
+        self.assertEqual(2, result["generation"])
+
+    def test_force_export_malformed_success_response_is_outcome_unknown(self):
+        invalid_results = [
+            (
+                {"status": "queued"},
+                "导出任务响应缺少有效 generation（必须为整数）",
+            ),
+            (
+                {"status": "queued", "generation": "2"},
+                "导出任务响应缺少有效 generation（必须为整数）",
+            ),
+            (
+                {"status": "unknown", "generation": 2},
+                "导出任务响应缺少有效 status",
+            ),
+            (
+                {"status": "succeeded", "generation": 2},
+                "导出成功响应缺少有效 download_url",
+            ),
+        ]
+        for result, expected_message in invalid_results:
+            with self.subTest(result=result):
+                client = main.PPTClient.__new__(main.PPTClient)
+                client._request = mock.Mock(return_value=result)
+
+                with self.assertRaises(main.APIError) as raised:
+                    client.create_export_task("s1", force_regenerate=True)
+
+                self.assertTrue(raised.exception.outcome_unknown)
+                self.assertEqual(expected_message, raised.exception.message)
+
+    def test_get_export_malformed_response_is_not_outcome_unknown(self):
+        invalid_results = [
+            {"status": "queued"},
+            {"status": "succeeded", "generation": 2},
+        ]
+        for result in invalid_results:
+            with self.subTest(result=result):
+                client = main.PPTClient.__new__(main.PPTClient)
+                client._request = mock.Mock(return_value=result)
+
+                with self.assertRaises(main.APIError) as raised:
+                    client.get_export_task("s1")
+
+                self.assertFalse(raised.exception.outcome_unknown)
+
+    def test_force_export_keeps_request_error_outcome_and_details(self):
+        rejected = main.APIError(
+            "请求被明确拒绝",
+            code=400,
+            detail="force_regenerate 参数错误",
+            outcome_unknown=False,
+        )
+        client = main.PPTClient.__new__(main.PPTClient)
+        client._request = mock.Mock(side_effect=rejected)
+
+        with self.assertRaises(main.APIError) as raised:
+            client.create_export_task("s1", force_regenerate=True)
+
+        self.assertIs(rejected, raised.exception)
+        self.assertFalse(raised.exception.outcome_unknown)
+        self.assertEqual(400, raised.exception.code)
+        self.assertEqual("force_regenerate 参数错误", raised.exception.detail)
+
     def test_client_rejects_invalid_export_status(self):
         invalid_results = [{}, {"status": 1}, {"status": "unknown"}]
         for result in invalid_results:
@@ -229,9 +419,9 @@ class WaitingUserInputTests(unittest.TestCase):
 
     def test_export_success_requires_download_url(self):
         invalid_results = [
-            {"status": "succeeded"},
-            {"status": "succeeded", "download_url": ""},
-            {"status": "succeeded", "download_url": 123},
+            {"status": "succeeded", "generation": 1},
+            {"status": "succeeded", "generation": 1, "download_url": ""},
+            {"status": "succeeded", "generation": 1, "download_url": 123},
         ]
         for result in invalid_results:
             with self.subTest(result=result):
@@ -242,9 +432,41 @@ class WaitingUserInputTests(unittest.TestCase):
 
     def test_export_failure_gets_default_error_message(self):
         client = main.PPTClient.__new__(main.PPTClient)
-        client._request = mock.Mock(return_value={"status": "failed"})
+        client._request = mock.Mock(
+            return_value={"status": "failed", "generation": 1}
+        )
         result = client.get_export_task("s1")
         self.assertEqual("导出任务失败", result["error_message"])
+
+    def test_export_generation_rejects_invalid_values(self):
+        invalid_results = [
+            {"status": "queued"},
+            {"status": "queued", "generation": "1"},
+            {"status": "queued", "generation": True},
+            {"status": "queued", "generation": 1.0},
+            {"status": "queued", "generation": None},
+            {"status": "queued", "generation": -1},
+            {"status": "queued", "generation": 0},
+            {"status": "not_created", "generation": 1},
+        ]
+        for result in invalid_results:
+            with self.subTest(result=result):
+                with self.assertRaises(main.APIError):
+                    main.validate_export_result(result)
+
+    def test_export_generation_accepts_valid_values(self):
+        self.assertEqual(
+            0,
+            main.validate_export_result(
+                {"status": "not_created", "generation": 0}
+            )["generation"],
+        )
+        self.assertEqual(
+            1,
+            main.validate_export_result(
+                {"status": "queued", "generation": 1}
+            )["generation"],
+        )
 
     def test_download_export_uses_safe_local_filename(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1708,7 +1930,7 @@ class WaitingUserInputTests(unittest.TestCase):
 
             def create_export_task(self, _session_id):
                 self.created = True
-                return {"status": "queued"}
+                return {"status": "queued", "generation": 1}
 
         statuses = [
             {"status": "running", "is_finished": False},
@@ -1755,7 +1977,11 @@ class WaitingUserInputTests(unittest.TestCase):
                 }
 
             def create_export_task(self, _session_id):
-                return {"status": "succeeded", "download_url": "https://example.com"}
+                return {
+                    "status": "succeeded",
+                    "generation": 1,
+                    "download_url": "https://example.com",
+                }
 
         with tempfile.TemporaryDirectory() as directory:
             state_path = pathlib.Path(directory) / "state.json"
@@ -1805,19 +2031,20 @@ class WaitingUserInputTests(unittest.TestCase):
 
             def get_export_task(self, _session_id):
                 self.get_calls += 1
-                return {"status": "not_created"}
+                return {"status": "not_created", "generation": 0}
 
             def create_export_task(self, _session_id):
                 self.create_calls += 1
                 return {
                     "status": "succeeded",
+                    "generation": 1,
                     "download_url": "https://example.com/result",
                 }
 
         with temporary_state(
             {
                 "session_id": "s1",
-                "export": {"status": "running"},
+                "export": {"status": "running", "generation": 1},
             }
         ) as state_path:
             client = Client()
@@ -1857,6 +2084,7 @@ class WaitingUserInputTests(unittest.TestCase):
             def create_export_task(self, _session_id):
                 return {
                     "status": "succeeded",
+                    "generation": 1,
                     "download_url": "https://example.com/result",
                     "file_name": "result.pptx",
                 }
@@ -1922,6 +2150,7 @@ class WaitingUserInputTests(unittest.TestCase):
                     "session_id": "s1",
                     "export": {
                         "status": "succeeded",
+                        "generation": 1,
                         "local_path": str(local_path),
                         "file_size": local_path.stat().st_size,
                     },
@@ -1963,6 +2192,7 @@ class WaitingUserInputTests(unittest.TestCase):
                 "session_id": "s1",
                 "export": {
                     "status": "succeeded",
+                    "generation": 1,
                     "download_url": "https://example.com/result",
                     "file_name": "result.pptx",
                 },
@@ -1994,6 +2224,1407 @@ class WaitingUserInputTests(unittest.TestCase):
             download.assert_called_once()
             saved = main.load_state(state_path)
             self.assertEqual(local_path, saved["export"]["local_path"])
+
+    def test_export_parser_recognizes_force_and_documents_semantics(self):
+        captured = []
+        with mock.patch.object(
+            main.sys, "argv", ["main.py", "export", "--force"]
+        ):
+            with mock.patch.object(
+                main,
+                "cmd_export",
+                side_effect=lambda args: captured.append(args) or 0,
+            ):
+                self.assertEqual(0, main.main())
+
+        self.assertTrue(captured[0].force)
+
+        output = io.StringIO()
+        with mock.patch.object(
+            main.sys, "argv", ["main.py", "export", "--help"]
+        ):
+            with contextlib.redirect_stdout(output):
+                with self.assertRaises(SystemExit) as raised:
+                    main.main()
+        self.assertEqual(0, raised.exception.code)
+        self.assertIn("--force", output.getvalue())
+        self.assertIn(
+            "请求强制重新导出；最新任务为终态时新建代次，"
+            "排队或运行中时复用活动代次",
+            output.getvalue(),
+        )
+
+    def test_force_export_bypasses_local_reuse_and_switches_after_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    },
+                ],
+                force_result={"status": "queued", "generation": 2},
+            )
+
+            def download(result, session_id, saved_state_path):
+                before_download = main.load_state(saved_state_path)
+                self.assertEqual(1, before_download["export"]["generation"])
+                self.assertEqual(
+                    2,
+                    before_download["force_export_claimed_generation"],
+                )
+                self.assertEqual(b"old-pptx", old_path.read_bytes())
+                return successful_force_download(directory)(
+                    result, session_id, saved_state_path
+                )
+
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main, "download_export", side_effect=download
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0, main.cmd_export(export_args(state_path, force=True))
+                        )
+
+            saved = main.load_state(state_path)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(0, client.ordinary_create_calls)
+            self.assertEqual(2, saved["export"]["generation"])
+            self.assertEqual("none", saved["force_export_state"])
+            self.assertNotIn("force_export", saved)
+            self.assertNotIn("force_export_baseline_generation", saved)
+            self.assertNotIn("force_export_claimed_generation", saved)
+            self.assertNotIn("force_export_schema_version", saved)
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_force_export_explicit_submission_failure_preserves_old_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    }
+                ],
+                force_error=main.APIError(
+                    "force 参数被拒绝 https://example.com/private"
+                    "?token=secret-token",
+                    outcome_unknown=False,
+                ),
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with self.assertRaises(main.APIError) as raised:
+                    main.cmd_export(export_args(state_path, force=True))
+
+            self.assertFalse(raised.exception.outcome_unknown)
+            self.assertNotIn("https://", raised.exception.message)
+            self.assertNotIn("secret-token", raised.exception.message)
+            saved = main.load_state(state_path)
+            self.assertEqual("force_export_failed", saved["force_export_state"])
+            self.assertEqual(1, saved["force_export_schema_version"])
+            self.assertIn("force 参数被拒绝", saved["force_export_error"])
+            self.assertEqual(1, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+            self.assertEqual(1, client.force_calls)
+
+    def test_force_export_terminal_failure_preserves_old_export_and_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    }
+                ],
+                force_result={
+                    "status": "failed",
+                    "generation": 2,
+                    "error_message": (
+                        "渲染失败 https://example.com/private"
+                        "?token=secret-token"
+                    ),
+                },
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with self.assertRaisesRegex(main.APIError, "渲染失败"):
+                    main.cmd_export(export_args(state_path, force=True))
+
+            saved = main.load_state(state_path)
+            self.assertEqual("force_export_failed", saved["force_export_state"])
+            self.assertEqual(2, saved["force_export"]["generation"])
+            self.assertEqual("failed", saved["force_export"]["status"])
+            self.assertIn("渲染失败", saved["force_export_error"])
+            self.assertNotIn("https://", saved["force_export_error"])
+            self.assertNotIn(
+                "secret-token",
+                saved["force_export"]["error_message"],
+            )
+            self.assertEqual(1, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_force_export_download_failure_keeps_recoverable_force_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    }
+                ],
+                force_result={
+                    "status": "succeeded",
+                    "generation": 2,
+                    "download_url": "https://example.com/new",
+                },
+            )
+            download_attempts = 0
+
+            def download(result, session_id, saved_state_path):
+                nonlocal download_attempts
+                download_attempts += 1
+                if download_attempts == 1:
+                    raise main.APIError(
+                        "下载中断 https://example.com/private"
+                        "?token=secret-token"
+                    )
+                return successful_force_download(
+                    directory,
+                    claimed_generation=2,
+                )(result, session_id, saved_state_path)
+
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main, "download_export", side_effect=download
+                ):
+                    with self.assertRaises(main.APIError) as raised:
+                        main.cmd_export(export_args(state_path, force=True))
+                    self.assertIn("下载中断", raised.exception.message)
+                    self.assertNotIn("https://", raised.exception.message)
+                    self.assertNotIn("secret-token", raised.exception.message)
+
+                    failed = main.load_state(state_path)
+                    self.assertEqual(
+                        "force_export_polling",
+                        failed["force_export_state"],
+                    )
+                    self.assertEqual("succeeded", failed["force_export"]["status"])
+                    self.assertEqual(2, failed["force_export"]["generation"])
+                    self.assertEqual(
+                        2,
+                        failed["force_export_claimed_generation"],
+                    )
+                    self.assertIn("下载中断", failed["force_export_error"])
+                    self.assertNotIn("https://", failed["force_export_error"])
+                    self.assertNotIn(
+                        "secret-token",
+                        failed["force_export_error"],
+                    )
+                    self.assertEqual(1, failed["export"]["generation"])
+                    self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0,
+                            main.cmd_export(export_args(state_path, force=True)),
+                        )
+
+            saved = main.load_state(state_path)
+            self.assertEqual(2, saved["export"]["generation"])
+            self.assertEqual(2, download_attempts)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(1, client.export_get_calls)
+            self.assertNotIn("force_export_error", saved)
+            self.assertNotIn("force_export_claimed_generation", saved)
+
+    def test_force_export_poll_does_not_accept_a_different_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                ],
+                force_result={"status": "queued", "generation": 2},
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(main, "download_export") as download:
+                    with self.assertRaises(main.APIError) as raised:
+                        main.cmd_export(export_args(state_path, force=True))
+
+            self.assertTrue(raised.exception.outcome_unknown)
+            download.assert_not_called()
+            saved = main.load_state(state_path)
+            self.assertEqual("force_export_unknown", saved["force_export_state"])
+            self.assertEqual(1, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_force_export_generation_drift_stays_bound_across_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    {"status": "running", "generation": 3},
+                    {
+                        "status": "succeeded",
+                        "generation": 3,
+                        "download_url": "https://example.com/other",
+                    },
+                ],
+                force_result={"status": "queued", "generation": 2},
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(main, "download_export") as download:
+                    for _index in range(2):
+                        with self.assertRaises(main.APIError) as raised:
+                            main.cmd_export(export_args(state_path, force=True))
+                        self.assertTrue(raised.exception.outcome_unknown)
+
+            download.assert_not_called()
+            saved = main.load_state(state_path)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(3, client.export_get_calls)
+            self.assertEqual("force_export_unknown", saved["force_export_state"])
+            self.assertEqual(2, saved["force_export_claimed_generation"])
+            self.assertEqual(2, saved["force_export"]["generation"])
+            self.assertEqual("queued", saved["force_export"]["status"])
+            self.assertEqual(1, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_claimed_force_export_read_failure_recovers_only_same_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    main.APIError("轮询查询失败"),
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    },
+                ],
+                force_result={"status": "queued", "generation": 2},
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(
+                        directory,
+                        claimed_generation=2,
+                    ),
+                ):
+                    with self.assertRaises(main.APIError) as raised:
+                        main.cmd_export(export_args(state_path, force=True))
+                    self.assertTrue(raised.exception.outcome_unknown)
+                    failed = main.load_state(state_path)
+                    self.assertEqual(
+                        "force_export_unknown",
+                        failed["force_export_state"],
+                    )
+                    self.assertEqual(
+                        2,
+                        failed["force_export_claimed_generation"],
+                    )
+                    self.assertEqual(2, failed["force_export"]["generation"])
+                    self.assertIn(
+                        "轮询查询失败",
+                        failed["force_export_error"],
+                    )
+
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0,
+                            main.cmd_export(export_args(state_path, force=True)),
+                        )
+
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(2, main.load_state(state_path)["export"]["generation"])
+
+    def test_force_export_ambiguous_post_reconciles_new_generation_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    {"status": "queued", "generation": 2},
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    },
+                ],
+                force_error=main.APIError(
+                    "响应不可解析", outcome_unknown=True
+                ),
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(
+                        directory,
+                        claimed_generation=2,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0, main.cmd_export(export_args(state_path, force=True))
+                        )
+
+            saved = main.load_state(state_path)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(3, client.export_get_calls)
+            self.assertEqual(2, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_force_export_ambiguous_equal_terminal_stays_unknown_without_repost(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            terminal = {
+                "status": "succeeded",
+                "generation": 1,
+                "download_url": "https://example.com/old",
+            }
+            client = ScriptedForceClient(
+                [terminal, terminal, terminal],
+                force_error=main.APIError("请求超时", outcome_unknown=True),
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                for _index in range(2):
+                    with self.assertRaises(main.APIError) as raised:
+                        main.cmd_export(export_args(state_path, force=True))
+                    self.assertTrue(raised.exception.outcome_unknown)
+
+            saved = main.load_state(state_path)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(3, client.export_get_calls)
+            self.assertEqual("force_export_unknown", saved["force_export_state"])
+            self.assertIn("不要重复提交", raised.exception.message)
+            self.assertEqual(1, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_repeated_force_export_recovers_pending_before_session_query(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_state": "force_export_unknown",
+                    "force_export_baseline_generation": 1,
+                    "force_export_error": "请求超时",
+                },
+            )
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    }
+                ]
+            )
+            client.get_session_status = mock.Mock(
+                side_effect=main.APIError("会话查询暂时失败")
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(directory),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0, main.cmd_export(export_args(state_path, force=True))
+                        )
+
+            client.get_session_status.assert_not_called()
+            self.assertEqual(0, client.force_calls)
+            self.assertEqual(2, main.load_state(state_path)["export"]["generation"])
+
+    def test_submitting_force_export_recovers_without_reposting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_state": "force_export_submitting",
+                    "force_export_baseline_generation": 1,
+                },
+            )
+            client = ScriptedForceClient(
+                [
+                    {"status": "running", "generation": 2},
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    },
+                ]
+            )
+            client.get_session_status = mock.Mock(
+                side_effect=AssertionError("不应查询会话状态")
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(
+                        directory,
+                        claimed_generation=2,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0,
+                            main.cmd_export(export_args(state_path, force=True)),
+                        )
+
+            client.get_session_status.assert_not_called()
+            self.assertEqual(0, client.force_calls)
+            self.assertEqual(2, main.load_state(state_path)["export"]["generation"])
+
+    def test_force_export_ambiguous_equal_active_is_claimed_and_completed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    {"status": "running", "generation": 1},
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/refreshed",
+                    },
+                ],
+                force_error=main.APIError("连接中断", outcome_unknown=True),
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(
+                        directory,
+                        content=b"refreshed",
+                        claimed_generation=1,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0, main.cmd_export(export_args(state_path, force=True))
+                        )
+
+            saved = main.load_state(state_path)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual("none", saved["force_export_state"])
+            self.assertEqual(b"refreshed", pathlib.Path(
+                saved["export"]["local_path"]
+            ).read_bytes())
+
+    def test_force_export_ambiguous_lower_generation_is_not_claimed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(
+                directory, generation=2
+            )
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/old",
+                    },
+                    {"status": "running", "generation": 1},
+                ],
+                force_error=main.APIError("请求超时", outcome_unknown=True),
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(main, "download_export") as download:
+                    with self.assertRaises(main.APIError) as raised:
+                        main.cmd_export(export_args(state_path, force=True))
+
+            self.assertTrue(raised.exception.outcome_unknown)
+            download.assert_not_called()
+            saved = main.load_state(state_path)
+            self.assertEqual("force_export_unknown", saved["force_export_state"])
+            self.assertEqual(2, saved["export"]["generation"])
+            self.assertEqual(b"old-pptx", old_path.read_bytes())
+
+    def test_force_export_reconcile_get_failure_preserves_unknown_outcome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(directory)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                    },
+                    main.APIError("查询失败", outcome_unknown=False),
+                ],
+                force_error=main.APIError("请求超时", outcome_unknown=True),
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with self.assertRaises(main.APIError) as raised:
+                    main.cmd_export(export_args(state_path, force=True))
+
+            self.assertTrue(raised.exception.outcome_unknown)
+            saved = main.load_state(state_path)
+            self.assertEqual("force_export_unknown", saved["force_export_state"])
+            self.assertIn("查询失败", saved["force_export_error"])
+            self.assertEqual(1, client.force_calls)
+
+    def test_status_recovers_force_polling_before_ordinary_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_state": "force_export_polling",
+                    "force_export_baseline_generation": 1,
+                    "force_export": {"status": "queued", "generation": 2},
+                },
+            )
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    }
+                ]
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(directory),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(0, main.cmd_status(status_args(state_path)))
+
+            saved = main.load_state(state_path)
+            self.assertEqual(2, saved["export"]["generation"])
+            self.assertEqual(0, client.force_calls)
+            self.assertEqual(0, client.ordinary_create_calls)
+
+    def test_status_recovers_pending_force_before_any_session_work(self):
+        pending_states = [
+            {
+                "force_export_state": "force_export_polling",
+                "force_export_baseline_generation": 1,
+                "force_export_claimed_generation": 2,
+                "force_export": {"status": "queued", "generation": 2},
+            },
+            {
+                "force_export_state": "force_export_unknown",
+                "force_export_baseline_generation": 1,
+                "force_export_error": "请求超时",
+            },
+        ]
+        for force_fields in pending_states:
+            with self.subTest(force_state=force_fields["force_export_state"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path, _old_path = save_old_export_state(
+                        directory,
+                        force_fields=force_fields,
+                    )
+                    client = ScriptedForceClient(
+                        [
+                            {
+                                "status": "succeeded",
+                                "generation": 2,
+                                "download_url": "https://example.com/new",
+                            }
+                        ]
+                    )
+                    client.get_session_status = mock.Mock(
+                        side_effect=main.APIError("会话查询失败")
+                    )
+                    client.stop_session = mock.Mock(
+                        side_effect=AssertionError("不应停止会话")
+                    )
+                    with mock.patch.object(
+                        main, "PPTClient", return_value=client
+                    ):
+                        with mock.patch.object(
+                            main,
+                            "download_export",
+                            side_effect=successful_force_download(
+                                directory,
+                                claimed_generation=2,
+                            ),
+                        ):
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                self.assertEqual(
+                                    0,
+                                    main.cmd_status(status_args(state_path)),
+                                )
+
+                    client.get_session_status.assert_not_called()
+                    client.stop_session.assert_not_called()
+                    self.assertEqual(0, client.force_calls)
+                    self.assertEqual(
+                        2,
+                        main.load_state(state_path)["export"]["generation"],
+                    )
+
+    def test_status_reconciles_force_unknown_before_ordinary_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_state": "force_export_unknown",
+                    "force_export_baseline_generation": 1,
+                    "force_export_error": "请求超时",
+                },
+            )
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    }
+                ]
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(directory),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(0, main.cmd_status(status_args(state_path)))
+
+            saved = main.load_state(state_path)
+            self.assertEqual(2, saved["export"]["generation"])
+            self.assertEqual(1, client.export_get_calls)
+            self.assertEqual(0, client.force_calls)
+            self.assertEqual(0, client.ordinary_create_calls)
+
+    def test_ordinary_export_recovers_all_pending_force_states(self):
+        cases = [
+            (
+                {
+                    "force_export_state": "force_export_submitting",
+                    "force_export_baseline_generation": 1,
+                },
+                [{"status": "running", "generation": 2}],
+            ),
+            (
+                {
+                    "force_export_state": "force_export_unknown",
+                    "force_export_baseline_generation": 1,
+                    "force_export_error": "请求超时",
+                },
+                [{"status": "running", "generation": 2}],
+            ),
+            (
+                {
+                    "force_export_state": "force_export_polling",
+                    "force_export_baseline_generation": 1,
+                    "force_export_claimed_generation": 2,
+                    "force_export": {
+                        "status": "queued",
+                        "generation": 2,
+                    },
+                },
+                [],
+            ),
+        ]
+        for force_fields, export_gets in cases:
+            with self.subTest(force_state=force_fields["force_export_state"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path, _old_path = save_old_export_state(
+                        directory,
+                        force_fields=force_fields,
+                    )
+                    client = ScriptedForceClient(export_gets)
+                    client.get_session_status = mock.Mock(
+                        side_effect=AssertionError(
+                            "pending force 不应查询会话状态"
+                        )
+                    )
+                    with mock.patch.object(
+                        main, "PPTClient", return_value=client
+                    ):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            args = export_args(state_path, force=False)
+                            args.max_polls = 0
+                            self.assertEqual(
+                                0,
+                                main.cmd_export(args),
+                            )
+
+                    saved = main.load_state(state_path)
+                    self.assertEqual(
+                        "force_export_polling",
+                        saved["force_export_state"],
+                    )
+                    self.assertEqual(
+                        2,
+                        saved["force_export_claimed_generation"],
+                    )
+                    self.assertEqual(0, client.ordinary_create_calls)
+                    self.assertEqual(0, client.force_calls)
+                    client.get_session_status.assert_not_called()
+
+    def test_force_download_uses_generation_unique_path_for_same_file_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, old_path = save_old_export_state(directory)
+            old_named_path = pathlib.Path(directory, "deck.pptx")
+            old_named_path.write_bytes(b"old-deck")
+            state = main.load_state(state_path)
+            state["export"].update(
+                {
+                    "file_name": "deck.pptx",
+                    "local_path": str(old_named_path.resolve()),
+                    "file_size": old_named_path.stat().st_size,
+                }
+            )
+            main.save_state(state, state_path)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                        "file_name": "deck.pptx",
+                    }
+                ],
+                force_result={
+                    "status": "succeeded",
+                    "generation": 2,
+                    "download_url": "https://example.com/new",
+                    "file_name": "deck.pptx",
+                },
+            )
+            response = io.BytesIO(b"new-deck")
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main.request, "urlopen", return_value=response
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0,
+                            main.cmd_export(export_args(state_path, force=True)),
+                        )
+
+            saved = main.load_state(state_path)
+            expected = pathlib.Path(directory, "deck.generation-2.pptx")
+            self.assertEqual(b"old-deck", old_named_path.read_bytes())
+            self.assertEqual(b"new-deck", expected.read_bytes())
+            self.assertEqual(str(expected.resolve()), saved["export"]["local_path"])
+            self.assertNotEqual(old_path.resolve(), expected.resolve())
+
+    def test_force_unique_download_does_not_corrupt_old_state_on_save_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(directory)
+            old_named_path = pathlib.Path(directory, "deck.pptx")
+            old_named_path.write_bytes(b"old-deck")
+            state = main.load_state(state_path)
+            state["export"].update(
+                {
+                    "file_name": "deck.pptx",
+                    "local_path": str(old_named_path.resolve()),
+                    "file_size": old_named_path.stat().st_size,
+                }
+            )
+            main.save_state(state, state_path)
+            client = ScriptedForceClient(
+                [
+                    {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/old",
+                        "file_name": "deck.pptx",
+                    }
+                ],
+                force_result={
+                    "status": "succeeded",
+                    "generation": 2,
+                    "download_url": "https://example.com/new",
+                    "file_name": "deck.pptx",
+                },
+            )
+            real_save_state = main.save_state
+
+            def fail_final_save(candidate, path):
+                if (
+                    candidate.get("force_export_state") == "none"
+                    and candidate.get("export", {}).get("generation") == 2
+                ):
+                    raise OSError("最终状态保存失败")
+                return real_save_state(candidate, path)
+
+            response = io.BytesIO(b"new-deck")
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main.request, "urlopen", return_value=response
+                ):
+                    with mock.patch.object(
+                        main, "save_state", side_effect=fail_final_save
+                    ):
+                        with self.assertRaisesRegex(
+                            OSError, "最终状态保存失败"
+                        ):
+                            main.cmd_export(
+                                export_args(state_path, force=True)
+                            )
+
+            persisted = main.load_state(state_path)
+            self.assertEqual(1, persisted["export"]["generation"])
+            self.assertEqual(
+                str(old_named_path.resolve()),
+                persisted["export"]["local_path"],
+            )
+            self.assertEqual(b"old-deck", old_named_path.read_bytes())
+            generated = pathlib.Path(
+                directory, "deck.generation-2.pptx"
+            )
+            if generated.exists():
+                self.assertEqual(b"new-deck", generated.read_bytes())
+
+    def test_pending_force_schema_rejects_invalid_generation_relationships(self):
+        invalid_states = [
+            {
+                "force_export_state": "force_export_polling",
+                "force_export_baseline_generation": 2,
+                "force_export_claimed_generation": 1,
+                "force_export": {"status": "queued", "generation": 1},
+            },
+            {
+                "force_export_state": "force_export_polling",
+                "force_export_baseline_generation": 1,
+                "force_export_claimed_generation": 2,
+                "force_export": {"status": "queued", "generation": 3},
+            },
+        ]
+        for force_fields in invalid_states:
+            with self.subTest(force_fields=force_fields):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path, _old_path = save_old_export_state(
+                        directory,
+                        force_fields=force_fields,
+                    )
+                    client = ScriptedForceClient([])
+                    client.get_session_status = mock.Mock(
+                        side_effect=AssertionError("不应查询会话")
+                    )
+                    with mock.patch.object(
+                        main, "PPTClient", return_value=client
+                    ):
+                        with mock.patch.object(main, "download_export") as download:
+                            with self.assertRaises(main.APIError) as raised:
+                                main.cmd_export(
+                                    export_args(state_path, force=False)
+                                )
+
+                    self.assertTrue(raised.exception.outcome_unknown)
+                    download.assert_not_called()
+                    self.assertEqual(0, client.force_calls)
+                    self.assertEqual(0, client.ordinary_create_calls)
+                    client.get_session_status.assert_not_called()
+                    saved = main.load_state(state_path)
+                    self.assertEqual(
+                        "force_export_unknown",
+                        saved["force_export_state"],
+                    )
+                    self.assertEqual(1, saved["export"]["generation"])
+
+    def test_unknown_force_state_fails_closed_without_network_or_download(self):
+        for invalid_state in ["future_state", [], 123]:
+            with self.subTest(invalid_state=invalid_state):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path, _old_path = save_old_export_state(
+                        directory,
+                        force_fields={"force_export_state": invalid_state},
+                    )
+                    client = ScriptedForceClient([])
+                    client.get_session_status = mock.Mock(
+                        side_effect=AssertionError("不应查询会话")
+                    )
+                    with mock.patch.object(
+                        main, "PPTClient", return_value=client
+                    ):
+                        with mock.patch.object(
+                            main, "download_export"
+                        ) as download:
+                            with self.assertRaises(main.APIError) as raised:
+                                main.cmd_export(
+                                    export_args(state_path, force=False)
+                                )
+
+                    self.assertTrue(raised.exception.outcome_unknown)
+                    download.assert_not_called()
+                    client.get_session_status.assert_not_called()
+                    saved = main.load_state(state_path)
+                    self.assertEqual(
+                        "force_export_unknown",
+                        saved["force_export_state"],
+                    )
+                    self.assertEqual(1, saved["export"]["generation"])
+
+    def test_missing_force_state_with_pending_fields_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_baseline_generation": 1,
+                    "force_export": {"status": "queued", "generation": 2},
+                },
+            )
+            client = ScriptedForceClient([])
+            client.get_session_status = mock.Mock(
+                side_effect=AssertionError("不应查询会话")
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with self.assertRaises(main.APIError) as raised:
+                    main.cmd_export(export_args(state_path, force=False))
+
+            self.assertTrue(raised.exception.outcome_unknown)
+            client.get_session_status.assert_not_called()
+            saved = main.load_state(state_path)
+            self.assertEqual("force_export_unknown", saved["force_export_state"])
+            self.assertEqual(1, saved["export"]["generation"])
+
+    def test_legacy_polling_backfills_only_claimable_generation(self):
+        cases = [
+            (
+                {"status": "queued", "generation": 3},
+                True,
+            ),
+            (
+                {"status": "running", "generation": 3},
+                True,
+            ),
+            (
+                {"status": "queued", "generation": 1},
+                False,
+            ),
+            (
+                {"status": "not_created", "generation": 0},
+                False,
+            ),
+        ]
+        for force_export, accepted in cases:
+            with self.subTest(force_export=force_export, accepted=accepted):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path, _old_path = save_old_export_state(
+                        directory,
+                        force_fields={
+                            "force_export_state": "force_export_polling",
+                            "force_export_baseline_generation": 2,
+                            "force_export": force_export,
+                        },
+                        generation=2,
+                    )
+                    client = ScriptedForceClient([])
+                    client.get_session_status = mock.Mock(
+                        side_effect=AssertionError("不应查询会话")
+                    )
+                    with mock.patch.object(
+                        main, "PPTClient", return_value=client
+                    ):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            if accepted:
+                                args = export_args(
+                                    state_path, force=False
+                                )
+                                args.max_polls = 0
+                                self.assertEqual(
+                                    0,
+                                    main.cmd_export(args),
+                                )
+                            else:
+                                with self.assertRaises(main.APIError) as raised:
+                                    main.cmd_export(
+                                        export_args(
+                                            state_path, force=False
+                                        )
+                                    )
+                                self.assertTrue(
+                                    raised.exception.outcome_unknown
+                                )
+
+                    saved = main.load_state(state_path)
+                    if accepted:
+                        self.assertEqual(
+                            3,
+                            saved["force_export_claimed_generation"],
+                        )
+                        self.assertEqual(
+                            "force_export_polling",
+                            saved["force_export_state"],
+                        )
+                    else:
+                        self.assertEqual(
+                            "force_export_unknown",
+                            saved["force_export_state"],
+                        )
+                        self.assertNotIn(
+                            "force_export_claimed_generation",
+                            saved,
+                        )
+
+    def test_legacy_polling_same_generation_succeeded_is_downloaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_state": "force_export_polling",
+                    "force_export_baseline_generation": 1,
+                    "force_export": {
+                        "status": "succeeded",
+                        "generation": 1,
+                        "download_url": "https://example.com/refreshed",
+                    },
+                },
+            )
+            client = ScriptedForceClient([])
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(
+                        directory,
+                        claimed_generation=1,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            0,
+                            main.cmd_export(export_args(state_path)),
+                        )
+
+            saved = main.load_state(state_path)
+            self.assertEqual("none", saved["force_export_state"])
+            self.assertEqual(1, saved["export"]["generation"])
+            self.assertNotIn("force_export_schema_version", saved)
+            self.assertEqual(0, client.export_get_calls)
+
+    def test_legacy_polling_same_generation_failed_records_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_state": "force_export_polling",
+                    "force_export_baseline_generation": 1,
+                    "force_export": {
+                        "status": "failed",
+                        "generation": 1,
+                        "error_message": "legacy failed",
+                    },
+                },
+            )
+            client = ScriptedForceClient([])
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with self.assertRaisesRegex(main.APIError, "legacy failed"):
+                    main.cmd_export(export_args(state_path))
+
+            saved = main.load_state(state_path)
+            self.assertEqual(
+                "force_export_failed",
+                saved["force_export_state"],
+            )
+            self.assertEqual(1, saved["force_export_claimed_generation"])
+            self.assertEqual("legacy failed", saved["force_export_error"])
+            self.assertEqual(0, client.export_get_calls)
+
+    def test_versioned_polling_without_claimed_generation_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(
+                directory,
+                force_fields={
+                    "force_export_schema_version": 1,
+                    "force_export_state": "force_export_polling",
+                    "force_export_baseline_generation": 1,
+                    "force_export": {
+                        "status": "queued",
+                        "generation": 2,
+                    },
+                },
+            )
+            client = ScriptedForceClient([])
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with self.assertRaises(main.APIError) as raised:
+                    main.cmd_export(export_args(state_path))
+
+            self.assertTrue(raised.exception.outcome_unknown)
+            saved = main.load_state(state_path)
+            self.assertEqual(
+                "force_export_unknown",
+                saved["force_export_state"],
+            )
+            self.assertNotIn("force_export_claimed_generation", saved)
+            self.assertEqual(0, client.export_get_calls)
+
+    def test_module_imports_when_platform_lock_modules_are_unavailable(self):
+        original_import = __import__
+
+        def import_without_platform_locks(name, *args, **kwargs):
+            if name in {"fcntl", "msvcrt"}:
+                raise ImportError(f"{name} unavailable")
+            return original_import(name, *args, **kwargs)
+
+        isolated_spec = importlib.util.spec_from_file_location(
+            "raccoon_ppt_main_without_platform_locks",
+            pathlib.Path(__file__).parents[1] / "scripts" / "main.py",
+        )
+        isolated_main = importlib.util.module_from_spec(isolated_spec)
+        with mock.patch(
+            "builtins.__import__",
+            side_effect=import_without_platform_locks,
+        ):
+            isolated_spec.loader.exec_module(isolated_main)
+
+        self.assertIsNone(isolated_main._fcntl)
+        self.assertIsNone(isolated_main._msvcrt)
+        with self.assertRaisesRegex(
+            isolated_main.APIError,
+            "不支持安全文件锁",
+        ):
+            isolated_main.select_file_lock_backend("nt")
+
+    def test_windows_lock_backend_uses_nonblocking_one_byte_lock(self):
+        class FakeMsvcrt:
+            LK_NBLCK = 1
+            LK_UNLCK = 2
+
+            def __init__(self):
+                self.calls = []
+
+            def locking(self, descriptor, mode, size):
+                self.calls.append((descriptor, mode, size))
+
+        fake_msvcrt = FakeMsvcrt()
+        with tempfile.TemporaryFile() as lock_file:
+            with mock.patch.object(main, "_fcntl", None):
+                with mock.patch.object(main, "_msvcrt", fake_msvcrt):
+                    backend = main.select_file_lock_backend("nt")
+                    main.acquire_file_lock(lock_file.fileno(), backend)
+                    self.assertGreaterEqual(
+                        main.os.fstat(lock_file.fileno()).st_size,
+                        1,
+                    )
+                    main.release_file_lock(lock_file.fileno(), backend)
+
+        self.assertEqual(
+            [
+                (mock.ANY, fake_msvcrt.LK_NBLCK, 1),
+                (mock.ANY, fake_msvcrt.LK_UNLCK, 1),
+            ],
+            fake_msvcrt.calls,
+        )
+
+    def test_windows_lock_contention_uses_safe_retry_error(self):
+        class BusyMsvcrt:
+            LK_NBLCK = 1
+            LK_UNLCK = 2
+
+            @staticmethod
+            def locking(_descriptor, mode, _size):
+                if mode == BusyMsvcrt.LK_NBLCK:
+                    raise OSError("locked")
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = str(pathlib.Path(directory, "state.json"))
+            with mock.patch.object(main, "_msvcrt", BusyMsvcrt):
+                with mock.patch.object(
+                    main,
+                    "select_file_lock_backend",
+                    return_value="windows",
+                ):
+                    with self.assertRaisesRegex(
+                        main.APIError,
+                        "该状态文件正在操作，请稍后重试",
+                    ):
+                        with main.state_command_lock(state_path):
+                            self.fail("锁冲突时不应进入临界区")
+
+    def test_save_state_atomically_persists_json_with_private_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory, "state.json")
+            main.save_state({"session_id": "s1", "value": "完整"}, str(state_path))
+
+            self.assertEqual(
+                {"session_id": "s1", "value": "完整"},
+                main.load_state(str(state_path)),
+            )
+            self.assertEqual(0o600, state_path.stat().st_mode & 0o777)
+
+    def test_save_state_write_failure_preserves_old_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory, "state.json")
+            main.save_state({"generation": 1}, str(state_path))
+            with mock.patch.object(
+                main.json,
+                "dump",
+                side_effect=OSError("写入失败"),
+            ):
+                with self.assertRaisesRegex(OSError, "写入失败"):
+                    main.save_state({"generation": 2}, str(state_path))
+
+            self.assertEqual(
+                {"generation": 1},
+                main.load_state(str(state_path)),
+            )
+            self.assertEqual([], list(pathlib.Path(directory).glob("*.tmp")))
+
+    def test_save_state_replace_failure_preserves_old_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory, "state.json")
+            main.save_state({"generation": 1}, str(state_path))
+            with mock.patch.object(
+                main.os,
+                "replace",
+                side_effect=OSError("替换失败"),
+            ):
+                with self.assertRaisesRegex(OSError, "替换失败"):
+                    main.save_state({"generation": 2}, str(state_path))
+
+            self.assertEqual(
+                {"generation": 1},
+                main.load_state(str(state_path)),
+            )
+            self.assertEqual([], list(pathlib.Path(directory).glob("*.tmp")))
+
+    def test_same_state_concurrent_force_commands_submit_only_once(self):
+        class ConcurrentClient(ScriptedForceClient):
+            def __init__(self):
+                super().__init__(
+                    [
+                        {
+                            "status": "succeeded",
+                            "generation": 1,
+                            "download_url": "https://example.com/old",
+                        },
+                        {
+                            "status": "succeeded",
+                            "generation": 1,
+                            "download_url": "https://example.com/old",
+                        },
+                    ],
+                    force_result={
+                        "status": "succeeded",
+                        "generation": 2,
+                        "download_url": "https://example.com/new",
+                    },
+                )
+                self.first_session_call = threading.Event()
+                self.release_first_call = threading.Event()
+                self.session_calls = 0
+                self.counter_lock = threading.Lock()
+
+            def get_session_status(self, _session_id):
+                with self.counter_lock:
+                    self.session_calls += 1
+                    call_number = self.session_calls
+                if call_number == 1:
+                    self.first_session_call.set()
+                    if not self.release_first_call.wait(timeout=5):
+                        raise AssertionError("并发测试等待超时")
+                return {
+                    "status": "idle",
+                    "is_finished": True,
+                    "ppt_status": "success",
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path, _old_path = save_old_export_state(directory)
+            client = ConcurrentClient()
+            errors = []
+            second_started = threading.Event()
+
+            def invoke_force(mark_started=False):
+                if mark_started:
+                    second_started.set()
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        main.cmd_export(
+                            argparse.Namespace(
+                                host=None,
+                                token=None,
+                                state_path=state_path,
+                                poll_interval=0,
+                                max_polls=0,
+                                force=True,
+                            )
+                        )
+                except Exception as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    side_effect=successful_force_download(
+                        directory,
+                        claimed_generation=2,
+                    ),
+                ):
+                    first = threading.Thread(target=invoke_force)
+                    second = threading.Thread(
+                        target=invoke_force,
+                        kwargs={"mark_started": True},
+                    )
+                    first.start()
+                    self.assertTrue(
+                        client.first_session_call.wait(timeout=5)
+                    )
+                    second.start()
+                    self.assertTrue(second_started.wait(timeout=5))
+                    time.sleep(0.05)
+                    client.release_first_call.set()
+                    first.join(timeout=5)
+                    second.join(timeout=5)
+
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            self.assertEqual(1, len(errors))
+            self.assertIsInstance(errors[0], main.APIError)
+            self.assertIn("正在操作", errors[0].message)
+            self.assertEqual(1, client.force_calls)
+            self.assertEqual(1, client.session_calls)
+            saved = main.load_state(state_path)
+            self.assertEqual("none", saved["force_export_state"])
+            self.assertEqual(2, saved["export"]["generation"])
 
 
 if __name__ == "__main__":

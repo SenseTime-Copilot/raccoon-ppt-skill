@@ -105,6 +105,18 @@ Skill 调用最新版 PPT Agent OpenAPI。
 24. 导出 `succeeded` 必须包含非空 `download_url`；`status` 和 `export`
     随后自动下载到状态文件所在目录，并向用户提供本地绝对路径。
 
+### 普通导出与强制重导出
+
+| 用户意图/状态 | 必须执行 | 关键语义 |
+| --- | --- | --- |
+| 查询进度、普通导出 | `python3 scripts/main.py status` 或 `python3 scripts/main.py export` | 自动复用服务端最新导出任务和已有的有效本地 PPTX。 |
+| 明确“重新导出、重新生成 PPTX、不复用旧文件” | `python3 scripts/main.py export --force` | 发送 `{"force_regenerate": true}`；最新任务为终态时创建新 `generation` 和独立 OSS 文件，`queued/running` 时可复用 active generation。 |
+| force POST 超时或结果未知 | 再次执行 `export --force`，也可执行 `status` | CLI 先恢复待确认状态，只发 GET 并按 `generation` 对账，绝不自动重发 force POST；并发和重复命令由状态文件锁保护。 |
+| 新导出或下载失败 | 报告本次重导出失败 | 保留旧本地 PPTX 和旧成功记录；不得把旧文件报告为本次重导出成功。 |
+
+强制导出只有在新结果成功下载后才切换 `local_path`；新文件名包含
+`.generation-{generation}`，不会覆盖旧文件。
+
 ## 环境变量检查
 
 每次执行前检查：
@@ -286,6 +298,18 @@ python3 scripts/main.py query \
 python3 scripts/main.py export
 ```
 
+只有用户明确要求重新导出时才执行：
+
+```bash
+python3 scripts/main.py export --force
+```
+
+普通 `status`/`export` 复用最新服务端任务及有效本地文件。`--force` 发送
+`{"force_regenerate": true}`；服务端最新任务已为 `succeeded/failed` 时创建
+新 `generation` 和独立 OSS 文件，仍为 `queued/running` 时可复用 active
+generation。force POST 结果未知时，再次执行 `export --force` 或 `status`
+只会 GET 并按 `generation` 对账，不会重发 POST。
+
 `query` 提交前保存 `querying` 和待提交内容。HTTP 成功后先保存 `submitted`，
 再查询状态；即使后续状态查询失败，也不能把该次 HTTP 成功视为未提交。HTTP
 服务端明确拒绝时保存 `query_failed`，向用户展示错误并由用户决定是否重试。
@@ -311,7 +335,10 @@ python3 scripts/main.py export
 - `error`：展示用户可理解的错误，不输出堆栈。
 - 导出 `queued`、`running`：继续轮询。
 - 导出 `succeeded`：自动下载并向用户提供 `local_path` 绝对路径。
-- 导出 `failed`：展示 `error_message`，按需重新调用 `export`。
+- 导出 `failed`：展示 `error_message`；只有用户明确要求重新导出时才调用
+  `export --force`。
+- 强制导出或下载失败：保留旧本地 PPTX，不得把旧 `local_path` 报告为本次
+  重导出成功。
 - `resume` 明确失败且服务端仍处于停止态：恢复为 `awaiting_answer`，允许重试。
 - `resume` 写入结果不确定：进入 `resume_unknown`；HTTP 成功但只看到旧停止
   快照：进入 `resume_submitted`。两者都必须先执行 `status` 对账。
@@ -364,6 +391,9 @@ python3 scripts/main.py export
   `ppt_query`。
 - 不得在 `session_creating` 或 `session_create_unknown` 状态下自动创建新会话。
 - 不得把缺少有效 `download_url` 的导出结果报告为成功。
+- 不得在 force POST 结果未知时自动重发 POST；只能 GET 并按 `generation`
+  对账。
+- 不得删除或覆盖旧本地 PPTX，也不得把旧文件冒充本次重导出的结果。
 - 不得自动重试失败的 `query`，也不得在最新状态已为 `running` 时重复提交。
 - 不得创建新会话回答旧会话问题。
 - 不得在会话未完成时创建 PPTX 导出任务。
@@ -434,12 +464,13 @@ python3 scripts/main.py export
 要做：
 
 - 使用脚本提供的 `generate`、`resume`、`status`、
-  `normalize-category`、`export` 命令。
+  `normalize-category`、`export`、`export --force` 命令。
 - 使用中文参数和中文默认值。
 - 保留 `normalize_category` 的 alias、exact、passthrough 行为。
 - 对有效 `select_mode` 先停止再提问。
 - 对其他追问默认放过。
 - 会话完成后自动导出和下载，并向用户提供本地绝对路径。
+- 普通导出复用已有结果；只有用户明确要求不复用旧文件时使用 `export --force`。
 
 ## 参考文档
 

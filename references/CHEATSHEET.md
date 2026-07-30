@@ -20,7 +20,7 @@ $RACCOON_API_HOST/api/open/office/v2
 | 发起异步对话 | POST | `/agent/pptx/sessions/{session_id}/async_chat` |
 | 查询会话状态 | GET | `/agent/pptx/sessions/{session_id}/status` |
 | 停止当前对话 | POST | `/agent/pptx/sessions/{session_id}/stop` |
-| 创建或复用 PPTX 导出任务 | POST | `/agent/pptx/sessions/{session_id}/artifacts/export_task` |
+| 创建、复用或强制重建 PPTX 导出任务 | POST | `/agent/pptx/sessions/{session_id}/artifacts/export_task` |
 | 查询 PPTX 导出任务 | GET | `/agent/pptx/sessions/{session_id}/artifacts/export_task` |
 
 ## 最小请求体
@@ -154,15 +154,27 @@ PPT 失败后继续追问：
 
 导出状态：
 
-| 状态 | Skill 动作 |
-| --- | --- |
-| `not_created` | 调用 POST 创建任务 |
-| `queued`、`running` | 继续 GET 轮询 |
-| `succeeded` | 自动下载并返回 `local_path` |
-| `failed` | 展示 `error_message`，按需重新 POST |
+| 状态 | `generation` | Skill 动作 |
+| --- | --- | --- |
+| `not_created` | `0` | 普通导出调用 POST 创建任务 |
+| `queued`、`running` | 正整数 | 继续 GET 轮询 |
+| `succeeded` | 正整数 | 自动下载并返回 `local_path` |
+| `failed` | 正整数 | 展示 `error_message`；明确重导出时使用 `--force` |
 
 `succeeded` 缺少有效 `download_url` 时按协议错误处理；`failed` 缺少错误信息时
 使用“导出任务失败”。
+
+## 普通导出 vs 强制重新导出
+
+| 场景 | 命令 | 规则 |
+| --- | --- | --- |
+| 查询进度或普通导出 | `python3 scripts/main.py status` / `python3 scripts/main.py export` | 复用服务端最新任务及有效本地 PPTX。 |
+| 用户明确“重新导出、重新生成 PPTX、不复用旧文件” | `python3 scripts/main.py export --force` | POST `{"force_regenerate": true}`。终态后创建新 `generation` 和独立 OSS 文件；`queued/running` 可复用 active generation。 |
+| force POST 结果未知 | 再次 `export --force`，也可 `status` | 只 GET 并按 baseline/claimed `generation` 对账，绝不重发 POST；状态恢复和文件锁保护重复/并发命令。 |
+| 新导出、轮询或下载失败 | 报告失败 | 保留旧本地 PPTX；旧 `local_path` 不能报告为本次重导出成功。 |
+
+新 generation 成功下载后才切换本地记录，新文件名带
+`.generation-{generation}`，不会覆盖旧文件。
 
 ## download_url 使用说明
 
@@ -246,10 +258,12 @@ Skill 和用户侧使用中文值。枚举 KEY 只用于对照，不作为请求
 ## 错误处理口径
 
 - 参数类错误：提示用户补全或缩短输入。
-- 网络或单次请求超时：提示稍后重试；单次 HTTP 超时为 180 秒。
+- 网络或单次请求超时：提示稍后查询；单次 HTTP 超时为 180 秒。force POST
+  结果未知时只 GET 对账，不得重发 POST。
 - 长程生成：默认在约第 10、20、30 秒检查，之后返回任务 ID，等待用户主动
   查询。
 - `waiting_user_input`：仅有效 `select_mode` 介入，其他情况默认放过。
 - 停止失败或停止超时：不要向用户提问。
-- 导出失败：展示 `error_message`，按需重新发起导出。
+- 导出失败：展示 `error_message`；只有用户明确要求重新生成时才使用
+  `export --force`，并保留旧本地 PPTX。
 - JSON 格式错误：提示检查 `--answers-json`。
