@@ -1790,6 +1790,61 @@ class WaitingUserInputTests(unittest.TestCase):
                 saved["export"]["local_path"],
             )
 
+    def test_export_recreates_task_when_saved_running_is_not_created_remotely(self):
+        class Client:
+            def __init__(self):
+                self.get_calls = 0
+                self.create_calls = 0
+
+            def get_session_status(self, _session_id):
+                return {
+                    "status": "idle",
+                    "is_finished": True,
+                    "ppt_status": "success",
+                }
+
+            def get_export_task(self, _session_id):
+                self.get_calls += 1
+                return {"status": "not_created"}
+
+            def create_export_task(self, _session_id):
+                self.create_calls += 1
+                return {
+                    "status": "succeeded",
+                    "download_url": "https://example.com/result",
+                }
+
+        with temporary_state(
+            {
+                "session_id": "s1",
+                "export": {"status": "running"},
+            }
+        ) as state_path:
+            client = Client()
+            args = argparse.Namespace(
+                host=None,
+                token=None,
+                state_path=state_path,
+                poll_interval=0,
+                max_polls=1,
+            )
+            with mock.patch.object(main, "PPTClient", return_value=client):
+                with mock.patch.object(
+                    main,
+                    "download_export",
+                    return_value={
+                        "local_path": str(
+                            pathlib.Path(state_path).with_name("result.pptx").resolve()
+                        ),
+                        "file_size": 128,
+                    },
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(0, main.cmd_export(args))
+
+            self.assertEqual(1, client.get_calls)
+            self.assertEqual(1, client.create_calls)
+
     def test_status_success_automatically_exports_and_downloads(self):
         class Client:
             def get_session_status(self, _session_id):

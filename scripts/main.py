@@ -585,6 +585,11 @@ def deliver_export(
             client.create_export_task(state["session_id"])
         )
 
+    if result.get("status") == "not_created":
+        result = validate_export_result(
+            client.create_export_task(state["session_id"])
+        )
+
     for _index in range(max_polls):
         state["export"] = result
         save_state(state, state_path)
