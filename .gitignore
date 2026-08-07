@@ -12,6 +12,7 @@ downloads/
 *.local.json
 
 # AI dev tools / local agent configs
+.worktrees/
 .cursor/
 .windsurf/
 .cline/
@@ -243,3 +244,5 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+docs/superpowers

@@ -1,48 +1,125 @@
 interface:
   display_name: "Raccoon PPT"
-  short_description: "Generate PPT decks through ppt_jobs OpenAPI."
-  default_prompt: "Use $raccoon-ppt to create a PPT from my topic and return the final download link."
+  short_description: "Generate and export PPT decks through Agent OpenAPI."
+  default_prompt: "Use $raccoon-ppt to start a PPT task and return its task ID; on a later status request, download it locally if ready."
 
 policy:
   allow_implicit_invocation: true
 
 instructions: |
-  When user wants to generate a PPT/slides/presentation:
+  When the user wants to generate a PPT/slides/presentation:
 
-  1. Extract or ask for minimal required fields:
-     - prompt: what PPT to create
-     - role: speaker identity (max 10 chars)
-     - scene: usage scenario (max 10 chars)
-     - audience: target audience (max 10 chars)
-     - Note: API accepts any string value, not limited to predefined enums
+  1. Extract the minimal fields from the user's request whenever possible:
+     - prompt: what PPT to create (required)
+     - role: speaker identity; custom values max 10 chars
+     - scene: usage scenario; custom values max 10 chars
+     - audience: target audience; custom values max 10 chars
+     - page_count_desc: presentation duration and approximate page count
+     - If a field cannot be extracted, use its default:
+       role=企业管理者 (CEO/总监/经理), scene=工作汇报,
+       audience=投资人, page_count_desc=5分钟 (约5-10页).
+     - Use Chinese display values, never enum keys such as role_manager.
+     - Never collect or pass outline.
 
-  2. Call `python3 scripts/main.py generate` (takes ~2-3 min to return, this is normal API behavior)
+  2. Call `python3 scripts/main.py generate --prompt "..."`.
+     - The CLI preserves normalize_category behavior.
+     - Known aliases become canonical Chinese values.
+     - Unmatched Chinese values pass through unchanged.
+     - Every async_chat request explicitly sends enable_web_search=true and
+       enable_deep_research=true.
+     - The CLI persists session_id immediately after session creation and
+       persists the submission result before the first status poll.
+     - If generation_state is generate_unknown, call status to reconcile it.
+       Never run generate again or blindly resubmit ppt_query.
+     - If generation_state is generate_failed, show generation_error. The user
+       may correct the input and safely run generate again.
+     - session_creating/session_create_unknown blocks a new generate call.
+       The API has no idempotency or client-request lookup; require manual
+       resolution instead of automatically retrying.
+     - Reject an empty or whitespace-only prompt before creating a session.
 
-  3. After creation, tell user: "任务已创建，预计 10-120 分钟完成，稍后可查看进度"
+  3. After creation, tell the user:
+     "PPT 为长程任务，任务 ID：{session_id}。请稍后主动查询进度。"
+     The complete generation flow normally takes 20-60 minutes.
+     - Check three times, at about 10, 20, and 30 seconds.
+     - Stop checking after three unfinished results; wait for the user to
+       request status later.
+     - A single HTTP request keeps the original 180-second timeout.
 
-  4. Periodically check progress with `check-job` or `list-jobs`, notify user when succeeded
+  4. Handle session status:
+     - running: during the initial three checks, continue polling; afterwards
+       return session_id and wait for the user to request status
+     - idle + ppt_status=failed + non-empty ppt_last_message: show
+       ppt_last_message to the user, collect the user's follow-up, then call
+       `python3 scripts/main.py query --input "..."` and run only the three
+       configured checks
+       - query checks the latest status before submitting; if already running,
+         it does not submit again
+       - explicit server rejection may be retried only when the user chooses
+       - timeout, connection failure, malformed 2xx write response, or 5xx
+         enters query_unknown; never resubmit until status leaves the original
+         failed snapshot or the message changes
+     - idle + ppt_status=failed without ppt_last_message: report failure; do
+       not invent a follow-up or export
+     - idle + ppt_status=success: status automatically exports and downloads
+       the PPTX, then returns its absolute local_path
+     - terminating: wait for the stop operation to finish
+     - terminated/paused: tell the user the task stopped or paused
+     - error: show a user-friendly error
 
-  5. Handle task status:
-     - succeeded: provide download_url to user
-     - waiting_user_input: ask user the question, then use find-recent-job + resume
-     - queued/running: task is processing
-     - failed: show error_message
-     - business error 600020: multiple tasks running, try later
-     - business error 600021: task not ready for reply
+  5. Handle waiting_user_input with a strict allowlist:
+     - Intercept only when ask_user_info.ask_type is exactly select_mode and
+       questions are valid.
+       Every options item must be an object with a non-empty label;
+       allow_free_text=true may use an empty options list.
+     - Persist the original ask_user_info, call stop immediately, and confirm
+       the task stopped before asking the user.
+     - After the user answers, call `python3 scripts/main.py resume`.
+       - blank answers and invalid options are rejected
+       - answers-json must be a non-empty complete answer array for the current
+         questions
+       - resume_unknown and resume_submitted both require status reconciliation;
+         never treat an unchanged idle/terminated snapshot as acceptance
+       - never resubmit while either pending-confirmation state is present
+     - For every other ask_type, unknown type, missing ask_user_info, or
+       malformed question: do not stop, ask, or answer; continue only within
+       the three-check window.
+     - Apply this handling after generate, resume, query, and status. Preserve
+       a newly returned question when clearing the previous answer.
 
-  6. To continue a waiting_user_input task:
-     - First: `python3 scripts/main.py find-recent-job --statuses waiting_user_input`
-     - Then: `python3 scripts/main.py generate --prompt "<answer>" --resume-state <state_path>`
+  6. Decide between ordinary export and forced re-export from the user's intent.
+     - `status` and ordinary `export` reuse the latest server export task and a
+       valid local PPTX. They deliver only after status=idle and
+       ppt_status=success.
+     - Only when the user explicitly says "重新导出", "重新生成 PPTX", or
+       "不复用旧文件", run `python3 scripts/main.py export --force`.
+     - `--force` sends {"force_regenerate": true}. A terminal latest task
+       creates a new generation with an independent OSS object; queued/running
+       may reuse the active generation.
+     - If the force POST result is unknown, run `export --force` again or
+       `status`: the CLI must recover pending state using GET-only generation
+       reconciliation and must never automatically resend the POST. State
+       recovery and locking protect repeated or concurrent commands.
+     - queued/running: continue GET polling; succeeded: download and provide
+       local_path; failed: show error_message.
+     - Keep the old local PPTX until the new generation is downloaded. If
+       export or download fails, never report the old local_path as this
+       re-export's success.
+     - A missing or invalid download_url is an API error.
 
-  7. Never expose job_id, plan_id, outline to user
-
-  Examples:
-  - "帮我做一份 AI Agent 培训 PPT" → infer role/scene/audience, create task
-  - "继续刚才的 PPT，重点讲协作" → find-recent-job then resume
+  7. Never expose tokens, question keys, or local state-file paths. Provide
+     session_id as the PPT task ID and provide the downloaded PPTX local_path.
+     Never use the legacy ppt_jobs API or job_id workflow.
 
 examples:
   - user: "帮我生成一份面向投资人的 AI 创业项目路演 PPT"
-    assistant: "调用 generate --prompt '...' --role '企业管理者（CEO/总监/经理）' --scene '商业提案' --audience '投资人'"
+    assistant: "调用 generate，使用中文参数：role=企业管理者 (CEO/总监/经理)、scene=商业提案、audience=投资人"
 
-  - user: "继续，重点讲多 Agent 协作"
-    assistant: "调用 generate --prompt '重点讲多 Agent 协作' --resume-state ./output/ppt_job_state.json"
+  - user: "继续刚才的 PPT，我选择技术原理"
+    assistant: "仅当本地状态是已停止并等待回答的 select_mode 时，调用 resume --answer '技术原理'"
+
+  - user: "把刚才的 PPT 导出"
+    assistant: "调用 status；成功时自动导出下载并返回 local_path"
+
+  - user: "重新导出刚才的 PPTX，不要复用旧文件"
+    assistant: "调用 python3 scripts/main.py export --force；若 POST 结果未知，只 GET 并按 generation 对账，不重发 POST，失败时保留旧文件"
