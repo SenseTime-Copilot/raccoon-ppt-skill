@@ -190,6 +190,45 @@ def successful_force_download(
 
 
 class WaitingUserInputTests(unittest.TestCase):
+    def test_skill_version_comes_from_version_file(self):
+        expected = (
+            pathlib.Path(__file__).parents[1] / "version.txt"
+        ).read_text(encoding="utf-8").strip()
+
+        self.assertEqual(expected, main.SKILL_VERSION)
+        self.assertRegex(
+            main.SKILL_VERSION,
+            r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)",
+        )
+
+    def test_api_requests_include_skill_version_headers(self):
+        client = main.PPTClient.__new__(main.PPTClient)
+        client.host = "https://example.com"
+        client.token = "token"
+        response = mock.MagicMock()
+        response.read.return_value = json.dumps(
+            {"code": 0, "data": {}}
+        ).encode()
+        response.__enter__.return_value = response
+
+        with mock.patch.object(
+            main.request, "urlopen", return_value=response
+        ) as urlopen:
+            client._request("GET", "/agent/pptx/sessions/s1/status")
+            client._request("POST", "/agent/pptx/sessions", {})
+
+        self.assertEqual(2, urlopen.call_count)
+        for call in urlopen.call_args_list:
+            sent_request = call.args[0]
+            self.assertEqual(
+                f"raccoon-ppt-skill/{main.SKILL_VERSION}",
+                sent_request.get_header("User-agent"),
+            )
+            self.assertEqual(
+                main.SKILL_VERSION,
+                sent_request.get_header("X-raccoon-ppt-skill-version"),
+            )
+
     def test_client_uses_pptx_api_routes(self):
         client = main.PPTClient.__new__(main.PPTClient)
         captured = []

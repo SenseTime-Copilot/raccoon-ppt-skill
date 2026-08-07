@@ -428,11 +428,26 @@ POST /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
 GET  /api/open/office/v2/agent/pptx/sessions/{session_id}/artifacts/export_task
 ```
 
-鉴权：
+所有请求统一携带鉴权和客户端版本信息：
 
 ```text
 Authorization: Bearer $RACCOON_API_TOKEN
+User-Agent: raccoon-ppt-skill/{version.txt 中的版本}
+X-Raccoon-PPT-Skill-Version: {version.txt 中的版本}
 ```
+
+## 版本发布流程
+
+仓库根目录的 `version.txt` 是 Skill 版本的唯一来源，使用 SemVer 格式。发布新
+版本时只需按变更类型 bump 该文件：兼容修复递增 PATCH，向后兼容功能递增
+MINOR，不兼容变更递增 MAJOR。脚本启动时会校验版本格式，并可通过以下命令确认：
+
+```bash
+python3 scripts/main.py --version
+```
+
+所有 API 请求会自动读取并携带该版本，无需同步修改 Python 常量或文档中的
+版本号。URL 中的 `/v2` 是服务端 API 协议版本，与 Skill 版本相互独立。
 
 固定协议值：
 

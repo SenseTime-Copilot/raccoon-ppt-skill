@@ -139,11 +139,17 @@ PPT 任务 ID 提供给用户。当前版本使用 Agent Session OpenAPI，不�
 
 ## 4. 接口定义
 
-鉴权头统一为：
+请求头统一为：
 
 ```text
 Authorization: Bearer $RACCOON_API_TOKEN
+User-Agent: raccoon-ppt-skill/{version.txt 中的版本}
+X-Raccoon-PPT-Skill-Version: {version.txt 中的版本}
 ```
+
+Skill 版本仅在仓库根目录的 `version.txt` 中维护，采用 SemVer。每次发布只需
+bump 该文件；脚本启动时加载并校验该版本。Skill 版本用于识别客户端实现，和
+接口路径中的 `/v2` API 协议版本不是同一概念。
 
 接口基地址：
 

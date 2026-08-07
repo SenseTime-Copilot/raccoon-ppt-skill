@@ -25,6 +25,30 @@ except ImportError:
     _msvcrt = None
 
 
+VERSION_FILE = Path(__file__).resolve().parents[1] / "version.txt"
+SEMVER_PATTERN = re.compile(
+    r"^(0|[1-9]\d*)\."
+    r"(0|[1-9]\d*)\."
+    r"(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def load_skill_version() -> str:
+    """从仓库根目录的 version.txt 加载唯一的 Skill 版本号。"""
+    try:
+        version = VERSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"无法读取版本文件: {VERSION_FILE}") from exc
+    if not SEMVER_PATTERN.fullmatch(version):
+        raise RuntimeError(f"version.txt 不是合法的 SemVer 版本号: {version!r}")
+    return version
+
+
+SKILL_VERSION = load_skill_version()
+
+
 class APIError(Exception):
     def __init__(
         self,
@@ -489,6 +513,8 @@ class PPTClient:
         headers = {
             "Authorization": f"Bearer {self.token.strip()}",
             "Accept": "application/json",
+            "User-Agent": f"raccoon-ppt-skill/{SKILL_VERSION}",
+            "X-Raccoon-PPT-Skill-Version": SKILL_VERSION,
         }
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -2176,6 +2202,11 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Raccoon PPT Agent OpenAPI CLI")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {SKILL_VERSION}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     generate = subparsers.add_parser("generate", help="创建会话并异步生成 PPT")

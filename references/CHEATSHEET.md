@@ -4,7 +4,12 @@
 
 ```text
 Authorization: Bearer $RACCOON_API_TOKEN
+User-Agent: raccoon-ppt-skill/{version.txt 中的版本}
+X-Raccoon-PPT-Skill-Version: {version.txt 中的版本}
 ```
+
+版本升级只修改仓库根目录的 `version.txt`（SemVer），可执行
+`python3 scripts/main.py --version` 检查生效版本。
 
 基础地址：
 
